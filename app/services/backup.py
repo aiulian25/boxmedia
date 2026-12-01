@@ -371,6 +371,9 @@ class BackupService:
                 },
                 indent=2,
             ).encode("utf-8")
+            # Counted like any member, because the restore counts it: left out, an install
+            # sitting exactly on a budget wrote an archive that its own restore refused.
+            budget.admit(MANIFEST_NAME, len(manifest))
             manifest_info = tarfile.TarInfo(name=MANIFEST_NAME)
             manifest_info.size = len(manifest)
             tar.addfile(manifest_info, io.BytesIO(manifest))

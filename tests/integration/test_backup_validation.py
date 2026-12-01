@@ -402,6 +402,30 @@ def test_each_budget_is_enforced_when_reading(
     _assert_refused_and_harmless(settings, service, name, BackupCorruptError)
 
 
+def _data_files(settings: Settings) -> list[Path]:
+    return [
+        path for path in settings.data_dir.rglob("*")
+        if path.is_file() and settings.backups_dir not in path.parents
+        and path.name != ".data-owner.lock"
+    ]
+
+
+def test_create_and_verify_agree_at_the_member_cap(
+    install: tuple[Settings, bytes, BackupService], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The restore counts the manifest as a member; creation did not. An install sitting
+    exactly on the cap wrote an archive its own restore refused, found out only when needed."""
+    settings, _, service = install
+    members = len(_data_files(settings)) + 1  # every data file, and the manifest
+
+    monkeypatch.setattr(backup_module, "MAX_ARCHIVE_MEMBERS", members)
+    service.verify(service.create())  # right at the cap: written, and restorable
+
+    monkeypatch.setattr(backup_module, "MAX_ARCHIVE_MEMBERS", members - 1)
+    with pytest.raises(BackupCorruptError, match="members"):
+        service.create()  # one over: refused at creation, not discovered at restore
+
+
 def test_a_store_too_large_to_parse_is_refused_unparsed(
     install: tuple[Settings, bytes, BackupService], monkeypatch: pytest.MonkeyPatch
 ) -> None:
