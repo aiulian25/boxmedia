@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import base64
 import os
-import shutil
 import sys
 from pathlib import Path
 
@@ -94,12 +93,24 @@ def prepare_key(key_file: Path = KEY_FILE, data_dir: Path = DATA_DIR) -> bool:
         _own(key_directory)
 
 
+def _clear_docker_placeholder(key_file: Path) -> None:
+    """Remove the EMPTY directory Docker leaves where a file bind-mount's source was missing.
+
+    The older compose mounted the key as a file, which left `boxmedia.key/` behind on the
+    host. Only an empty one goes: a directory holding anything is somebody's files — the key
+    itself, when the variable names its folder by mistake — and this runs as root.
+    """
+    if any(key_file.iterdir()):
+        raise SystemExit(
+            f"error: BM_ENCRYPTION_KEY_FILE ({key_file}) names a directory that is not empty.\n"
+            "  It must name the key FILE, e.g. /secrets/boxmedia.key. Nothing was changed."
+        )
+    key_file.rmdir()
+
+
 def _place_key(key_file: Path, data_dir: Path) -> bool:
-    # Docker creates a missing bind-mount SOURCE as a directory, so a compose file that
-    # mounted the key as a file left `boxmedia.key/` behind on the host. The public
-    # compose mounts the directory now; this clears the wreckage of the older one.
     if key_file.is_dir():
-        shutil.rmtree(key_file)
+        _clear_docker_placeholder(key_file)
 
     if key_file.exists():
         # Present, but not necessarily READABLE by the app: a key generated on the host

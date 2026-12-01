@@ -226,6 +226,22 @@ def test_a_key_path_docker_turned_into_a_directory_is_cleared(
     assert key.is_file()
 
 
+def test_a_key_path_naming_a_full_directory_deletes_nothing(tmp_path: Path, owned) -> None:
+    """BM_ENCRYPTION_KEY_FILE pointed at the key's FOLDER by mistake. Init runs as root, and
+    clearing that directory deleted the only copy of the key before reporting it missing."""
+    folder = tmp_path / "secrets" / "keys"
+    folder.mkdir(parents=True)
+    (folder / "boxmedia.key").write_text("the-only-copy\n")
+    data = tmp_path / "data"
+    (data / "config").mkdir(parents=True)
+    (data / "config" / "user.yml").write_text("username: admin\n")
+
+    with pytest.raises(SystemExit, match="not empty"):
+        provision.prepare_key(folder, data)
+
+    assert (folder / "boxmedia.key").read_text() == "the-only-copy\n"
+
+
 # --- what the app says when nothing prepared its data directory ---
 
 
