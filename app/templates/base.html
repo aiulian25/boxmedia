@@ -63,8 +63,9 @@
   {% endif %}
   {% if sign_in_notice %}
   <p class="banner {% if sign_in_notice.failed %}banner-error{% else %}banner-success{% endif %} toast" role="status" data-toast>
-    Last sign-in: {{ sign_in_notice.at }} from {{ sign_in_notice.ip }}.{% if sign_in_notice.failed %}
+    {% if sign_in_notice.previous_known %}Last sign-in: {{ sign_in_notice.at }} from {{ sign_in_notice.ip }}.{% if sign_in_notice.failed %}
     {{ sign_in_notice.failed }} failed sign-in attempt(s) since then — check <a href="{{ url_base }}/security">security activity</a>.{% endif %}
+    {% else %}{{ sign_in_notice.failed }}{% if sign_in_notice.at_least %} or more{% endif %} failed sign-in attempt(s) before this one — check <a href="{{ url_base }}/security">security activity</a>.{% endif %}
   </p>
   {% endif %}
   {# Safe to fade because it is not the record: the failed run keeps its own card in the

@@ -53,11 +53,16 @@ def _sign_in_notice(audit: AuditLog) -> dict | None:
 
     Walks the audit log newest-first, counting failed attempts until it reaches the last
     success — the pair of facts that tell an admin whether someone else has been trying
-    (or has already got in). None on the very first sign-in, when there is nothing to
-    compare against.
+    (or has already got in). None on the very first sign-in with nothing tried before it.
+
+    Failures with no success among them still make a notice. The history read is bounded,
+    and a brute force long enough to push the last success out of it used to return
+    nothing at all — silencing the warning exactly when it mattered most. `at_least` says
+    the count stopped at the end of what was read rather than at a sign-in.
     """
     failures = 0
-    for entry in audit.tail(SIGN_IN_HISTORY_LIMIT):
+    entries = audit.tail(SIGN_IN_HISTORY_LIMIT)
+    for entry in entries:
         action = entry.get("action")
         if action == AuditAction.LOGIN_SUCCESS:
             return {
@@ -67,7 +72,14 @@ def _sign_in_notice(audit: AuditLog) -> dict | None:
             }
         if action == AuditAction.LOGIN_FAILURE:
             failures += 1
-    return None
+    if not failures:
+        return None
+    return {
+        "at": None,
+        "ip": None,
+        "failed": failures,
+        "at_least": len(entries) >= SIGN_IN_HISTORY_LIMIT,
+    }
 
 
 def _cookie_path(settings: Settings) -> str:

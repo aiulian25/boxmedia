@@ -205,9 +205,11 @@ def _sign_in_notice_view(request: Request) -> dict | None:
     if notice is None:
         return None
     return {
+        "previous_known": notice.get("at") is not None,
         "at": format_timestamp(parse_timestamp(notice.get("at"))),
         "ip": notice.get("ip") or "an unknown address",
         "failed": notice.get("failed") or 0,
+        "at_least": bool(notice.get("at_least")),
     }
 
 

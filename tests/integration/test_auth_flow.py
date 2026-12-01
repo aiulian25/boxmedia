@@ -154,6 +154,42 @@ def test_sign_in_notice_reports_previous_login_and_failures(harness: AppHarness)
     assert "banner-error" in page  # failures make it the alert style
 
 
+def test_a_brute_force_longer_than_the_history_still_raises_the_warning(
+    harness: AppHarness,
+) -> None:
+    """Enough failures pushed the last success out of the history read, and the notice that
+    exists to report them disappeared entirely."""
+    from app.core.audit import AuditAction
+    from app.web.auth import SIGN_IN_HISTORY_LIMIT
+
+    active = harness.activate()
+    harness.client.post("/logout", follow_redirects=False)
+    audit = harness.client.app.state.audit
+    for attempt in range(SIGN_IN_HISTORY_LIMIT + 1):
+        audit.record(
+            AuditAction.LOGIN_FAILURE, actor="admin", source_ip=f"203.0.113.{attempt % 250}"
+        )
+    harness.client.post(LOGIN, data={"username": "admin", "password": active},
+                        follow_redirects=False)
+
+    page = harness.client.get(LIBRARY).text
+    assert f"{SIGN_IN_HISTORY_LIMIT} or more failed sign-in attempt(s) before this one" in page
+    assert "banner-error" in page
+    assert "Last sign-in: —" not in page  # no invented previous sign-in
+
+
+def test_failures_with_no_sign_in_before_them_are_counted_exactly(tmp_path: Path) -> None:
+    from app.core.audit import AuditAction, AuditLog
+    from app.web.auth import _sign_in_notice
+
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    for _ in range(3):
+        audit.record(AuditAction.LOGIN_FAILURE, actor="admin", source_ip="203.0.113.7")
+
+    # The whole history was read, so the count is exact rather than "or more".
+    assert _sign_in_notice(audit) == {"at": None, "ip": None, "failed": 3, "at_least": False}
+
+
 def test_sign_in_notice_shows_once(harness: AppHarness) -> None:
     active = harness.activate()
     harness.client.post("/logout", follow_redirects=False)
