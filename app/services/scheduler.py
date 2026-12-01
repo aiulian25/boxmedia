@@ -79,6 +79,11 @@ DAILY_REFRESH_JITTER_SECONDS = MAX_JITTER_SECONDS
 # environment: a full disk out of the cache write, or a config file that cannot be read.
 # Deliberately not `Exception`: a bug must still surface, exactly as it does for backups.
 REFRESH_ERRORS = (RadarrError, SonarrError, OSError, ValueError)
+# APScheduler drops a job that starts more than one second late by default, logs a warning
+# and records nothing. A loop busy for a moment at the fire time — a slow disk, a backup
+# thread holding the GIL — cost a whole check, and with it two or three days of a new week.
+# Every job here is better late than never, and coalescing runs a long stall's backlog once.
+JOB_DEFAULTS = {"misfire_grace_time": None, "coalesce": True}
 
 
 def _jitter_for(interval_hours: int) -> int:
@@ -156,7 +161,7 @@ class BoxMediaScheduler:
         # history skipped while the container was down, with nobody there to press
         # the button. Optional like the services above; the app always passes it.
         self._backfill = backfill
-        self._scheduler = AsyncIOScheduler()
+        self._scheduler = AsyncIOScheduler(job_defaults=JOB_DEFAULTS)
 
     def last_run_at(self, reports: list[Report] | None = None) -> datetime | None:
         """When a scheduled run last happened, or None if one never has.

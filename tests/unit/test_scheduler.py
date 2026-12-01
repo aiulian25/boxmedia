@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -539,3 +541,22 @@ async def test_a_failed_scheduled_run_fetches_nothing_else(tmp_path: Path) -> No
     await scheduler._run_scheduled()
 
     assert backfill.started == []
+
+
+async def test_a_check_due_while_the_loop_was_busy_still_runs(monkeypatch) -> None:  # noqa: ANN001
+    """APScheduler's default skipped a job more than a second late, recording nothing. The
+    fresh install's catch-up is the one chart run whose fire time a test can set."""
+    from app.services import scheduler as scheduler_module
+
+    fire_in, busy_for, settle = 0.3, 1.6, 0.5
+    monkeypatch.setattr(scheduler_module, "STARTUP_GRACE_SECONDS", fire_in)
+    pipeline = StubPipeline()
+    scheduler = BoxMediaScheduler(pipeline, interval_hours=WEEKLY_HOURS)
+    scheduler.start()
+    try:
+        time.sleep(busy_for)  # synchronous work on the event loop across the fire time
+        await asyncio.sleep(settle)
+    finally:
+        scheduler.shutdown()
+
+    assert pipeline.triggers == [RunTrigger.SCHEDULED]
