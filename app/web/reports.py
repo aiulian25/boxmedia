@@ -154,6 +154,13 @@ def _today() -> date:
     return datetime.now(UTC).date()
 
 
+def _last_finished_week(request: Request) -> str:
+    """The newest finished week on the chart this install fetches: the region decides whether
+    that is a Friday-to-Thursday week or a weekend."""
+    region = request.app.state.filters.load().boxoffice_region
+    return last_finished_week(_today(), region=region)
+
+
 def _resolve_week(week: str, week_date: str) -> str | None:
     """A BOM week id (re-run) or a 'YYYY-MM-DD' date -> that week; empty -> None (current).
 
@@ -487,7 +494,7 @@ async def reports_list(request: Request) -> object:
     banner_text = _LIST_BANNERS.get(request.query_params.get("status", ""))
     # The week the picker opens on, and the last day it will accept. Dates after it
     # are greyed out in the calendar, which is what stops a too-early fetch at all.
-    finished = week_start(last_finished_week(_today()))
+    finished = week_start(_last_finished_week(request))
     schedule = _schedule_view(request, reports)
     # Computed from the report list already in hand, so the leaderboard costs no extra
     # read; only its five posters are fetched, and the weekly view has usually cached them.
@@ -924,7 +931,7 @@ async def run_now(
     # Week ids compare chronologically as strings (`find_latest_week` relies on the
     # same thing). The Re-run button and an old cached page reach this as well as the
     # picker, which is why the check lives here and not only in the template.
-    if resolved is not None and resolved > last_finished_week(_today()):
+    if resolved is not None and resolved > _last_finished_week(request):
         return _redirect_reports(request, WEEK_NOT_FINISHED_STATUS)
     # When each stored report last ran, before this one. Getting the same report back
     # with the same timestamp is precisely what "nothing had changed" means, and reading

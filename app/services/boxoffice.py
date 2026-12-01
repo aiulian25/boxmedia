@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Callable
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import quote, urljoin
@@ -116,6 +116,11 @@ def _currency_prefix(text: str) -> str | None:
 # early and sent any Monday-to-Thursday date picked in the week picker to the wrong week.
 MOJO_WEEK_START_ISO_WEEKDAY = 5  # isocalendar numbering: Monday is 1, Friday is 5
 DAYS_PER_WEEK = 7
+# Friday, Saturday and Sunday: the days a weekend chart covers, counted from its Friday.
+WEEKEND_DAYS = 3
+# How long after a week's last day Mojo may still not have its chart. A domestic week is
+# usually up within a day or two; a regional weekend fills in over the following days.
+PUBLICATION_GRACE = timedelta(days=7)
 
 
 def bom_week_id(day: date) -> str:
@@ -130,14 +135,17 @@ def bom_week_id(day: date) -> str:
     return f"{iso_year}W{iso_week:02d}"
 
 
-def last_finished_week(today: date) -> str:
-    """The newest week Box Office Mojo can hold a finished weekly chart for.
+def last_finished_week(today: date, *, region: str = DOMESTIC_REGION) -> str:
+    """The newest week Box Office Mojo can hold a finished chart for, on this region's chart.
 
-    Mojo's weeks run Friday to Thursday and a weekly chart only exists once its week
-    is over, so this is the Mojo week before the one `today` falls in. "Ended" is not
-    "published": Mojo posts a week some days after its Thursday, which is why the run
-    route also asks Mojo's own index before fetching a week by hand.
+    The domestic weekly chart runs Friday to Thursday and only exists once its week is over,
+    so that is the Mojo week before the one `today` falls in. A regional chart is a WEEKEND
+    chart, whole once its Sunday is over: applying the weekly rule to it refused a weekend
+    already fetched on Monday until the Friday after. "Ended" is not "published": Mojo posts
+    a week some days later, which is why the run route also asks Mojo's own index.
     """
+    if ChartScope(region).period == CHART_PERIOD_WEEKEND:
+        return bom_week_id(today - timedelta(days=WEEKEND_DAYS))
     return bom_week_id(today - timedelta(weeks=1))
 
 
@@ -563,6 +571,11 @@ async def fetch_weekly_chart(
     surfaces an honest "no data available" error instead of a different week. The
     returned week id is the one actually parsed, or "current" for the bare index page
     (the test mock). On failure, snapshot raw HTML and re-raise.
+
+    "Current" also steps back, once, over a week listing fewer titles than `top_n`: a regional
+    weekend fills in over days, and on a Monday night the newest GB weekend listed five films
+    — which passed the completeness check and would have been stored as that weekend's chart.
+    A week before it that is short as well says the chart itself is short, and the newest wins.
     """
     owns_client = client is None
     client = client or httpx.AsyncClient(
@@ -573,25 +586,25 @@ async def fetch_weekly_chart(
     html = ""
     try:
         candidates = await _week_candidates(client, url, week, area=area)
+        short: tuple[str, list[BoxOfficeEntry]] | None = None
         for position, candidate in enumerate(candidates):
             html = await _get_text(client, week_chart_url(url, candidate, area=area))
             try:
-                return (candidate or CURRENT_WEEK, parse_chart(html, top_n=top_n))
+                entries = parse_chart(html, top_n=top_n)
             except ScrapeError as exc:
+                if short is not None:
+                    return short  # the newer week was short; this one has no chart at all
                 if position < len(candidates) - 1:
                     continue  # current-week lookback: step back to the previous week
                 if isinstance(exc, MalformedChartError):
                     raise  # the week exists, so "no data" would misreport what went wrong
                 if week and week != CURRENT_WEEK:
-                    # A picked/re-run week is fetched exactly. Asked only on THIS path, so
-                    # a chart that parses — every scheduled run and backfill — costs no
-                    # extra request. Newer than anything Mojo lists means not out yet;
-                    # anything else with no chart is a real gap, and stays a stored one.
-                    latest = await _latest_published_week(client, url, area=area)
-                    if latest is not None and week > latest:
+                    # A picked/re-run week is fetched exactly. A week that ended only days
+                    # ago is not out yet; one with no chart long after is a real gap, and
+                    # stays a stored one.
+                    if _may_still_be_published(week, area, _today()):
                         raise WeekNotPublishedError(
-                            f"Box Office Mojo has not published week {week} yet — its "
-                            f"newest is {latest}."
+                            f"Box Office Mojo has not published week {week} yet."
                         ) from None
                     raise ScrapeError(
                         f"{NO_DATA_PREFIX} for week {week} — it may be in the "
@@ -599,7 +612,14 @@ async def fetch_weekly_chart(
                         "current week."
                     ) from None
                 raise  # current week exhausted its lookback -> surface the underlying error
-        raise ScrapeError("no box-office week could be resolved")  # unreachable: guards len>=1
+            resolved = (candidate or CURRENT_WEEK, entries)
+            if len(entries) >= top_n or len(candidates) == 1:
+                return resolved
+            if short is not None:
+                return short  # two short weeks running: the chart is short, so the newest
+            short = resolved
+        # Reached only when the last candidate was the first short one: still the best there is.
+        return short
     except httpx.HTTPError as exc:
         raise ScrapeError(f"{FETCH_FAILED_PREFIX}: {exc}") from exc
     except WeekNotPublishedError:
@@ -656,13 +676,32 @@ async def _get_text(client: httpx.AsyncClient, target: str) -> str:
     return response.text
 
 
-async def _latest_published_week(
+def _today() -> date:
+    """UTC, like the scheduler's cadence and the run route, so a week has one age."""
+    return datetime.now(UTC).date()
+
+
+def _may_still_be_published(week: str, area: str, today: date) -> bool:
+    """Whether a week with no chart could simply not be out yet.
+
+    Decided from the calendar, not from Mojo's index: the index links weeks that have not
+    even begun (on 30/11/2026 it linked 2026W49, starting 4/12), so "newer than anything it
+    lists" was never true and an unpublished week was stored as a permanent failure.
+    """
+    start = week_start(week)
+    if start is None:
+        return False
+    weekend = ChartScope(area).period == CHART_PERIOD_WEEKEND
+    days_covered = WEEKEND_DAYS if weekend else DAYS_PER_WEEK
+    return today < start + timedelta(days=days_covered) + PUBLICATION_GRACE
+
+
+async def _newest_listed_week(
     client: httpx.AsyncClient, url: str, *, area: str = DOMESTIC_REGION
 ) -> str | None:
-    """The newest week Mojo's own index links, or None when the index cannot be read.
-
-    Mojo's index is the authority on which weeks exist. The calendar can say a week has
-    ended; only Mojo can say it has been published, which happens some days later.
+    """The newest week Mojo's index links, or None when the index cannot be read — where the
+    current lookback starts. It links weeks that have not happened yet, so it says nothing
+    about which are published; the lookback steps back over those.
     """
     try:
         index = await client.get(week_chart_url(url, None, area=area))
@@ -680,7 +719,7 @@ async def _week_candidates(
     `None` means the bare page itself (the test mock serves a chart there)."""
     if week and week != CURRENT_WEEK:
         return [week]
-    latest = await _latest_published_week(client, url, area=area)
+    latest = await _newest_listed_week(client, url, area=area)
     if latest is None:
         return [None]  # bare page (test mock serves a chart there)
     candidates: list[str | None] = [latest]

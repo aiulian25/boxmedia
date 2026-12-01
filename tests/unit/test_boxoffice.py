@@ -9,6 +9,7 @@ import httpx
 import pytest
 import respx
 
+from app.services import boxoffice
 from app.services.boxoffice import (
     BOM_WEEKLY_URL,
     DOMESTIC_REGION,
@@ -36,6 +37,7 @@ from app.services.boxoffice import (
     find_latest_week,
     format_gross,
     is_week_id,
+    last_finished_week,
     list_snapshots,
     next_week_id,
     parse_chart,
@@ -157,6 +159,25 @@ def test_a_monday_to_thursday_date_belongs_to_the_week_before(day: date, week: s
     assert bom_week_id(day) == week
 
 
+@pytest.mark.parametrize(
+    ("today", "region", "finished"),
+    [
+        (date(2026, 11, 15), "GB", "2026W45"),  # Sunday: weekend 13-15/11 not over yet
+        (date(2026, 11, 16), "GB", "2026W46"),  # Monday: it is
+        (date(2026, 11, 19), "GB", "2026W46"),  # Thursday
+        (date(2026, 11, 20), "GB", "2026W46"),  # Friday: the next weekend has only begun
+        (date(2026, 11, 19), DOMESTIC_REGION, "2026W45"),  # weekly: W46 runs to Thursday
+        (date(2026, 11, 20), DOMESTIC_REGION, "2026W46"),  # and is over on Friday
+    ],
+)
+def test_a_weekend_chart_is_finished_once_its_sunday_is_over(
+    today: date, region: str, finished: str
+) -> None:
+    """Applying the weekly rule to a regional weekend refused a weekend the schedule had
+    already fetched on Monday until the Friday after."""
+    assert last_finished_week(today, region=region) == finished
+
+
 def test_week_chart_url() -> None:
     base = "https://www.boxofficemojo.com/weekly"
     assert week_chart_url(base, None) == "https://www.boxofficemojo.com/weekly/"
@@ -261,19 +282,88 @@ async def test_current_falls_back_over_in_progress_week(tmp_path: Path) -> None:
     assert thin_route.called and full_route.called  # tried W32, fell back to W31
 
 
+def _chart_with_rows(rows: int) -> str:
+    """The fixture cut off after `rows` films — a week still filling in."""
+    head, _, _ = _fixture_html().partition(f'<td class="mojo-field-type-rank">{rows + 1}</td>')
+    return head + "</table></body></html>"
+
+
+HALF_REPORTED_ROWS = 5  # what the newest GB weekend listed on Monday 30/11/2026, 23:58 UTC
+
+
+def _two_week_index() -> str:
+    return '<a href="/weekly/2026W47/">a</a><a href="/weekly/2026W48/">b</a>'
+
+
+@respx.mock
+async def test_current_steps_back_over_a_week_shorter_than_the_depth(tmp_path: Path) -> None:
+    """Five rows cleared the completeness check, so a half-reported weekend was stored as
+    that weekend's chart. The week before is whole, and is what a check should record."""
+    respx.get(BOM_WEEKLY_URL).mock(return_value=httpx.Response(200, text=_two_week_index()))
+    respx.get(f"{BOM_WEEKLY_URL}2026W48/").mock(
+        return_value=httpx.Response(200, text=_chart_with_rows(HALF_REPORTED_ROWS))
+    )
+    respx.get(f"{BOM_WEEKLY_URL}2026W47/").mock(
+        return_value=httpx.Response(200, text=_fixture_html())
+    )
+
+    resolved, entries = await fetch_weekly_chart(snapshot_dir=tmp_path / "sf", top_n=TOP_N)
+
+    assert (resolved, len(entries)) == ("2026W47", TOP_N)
+
+
+@respx.mock
+async def test_a_chart_that_is_simply_short_still_records_its_newest_week(tmp_path: Path) -> None:
+    """Two short weeks running is a short chart, not a half-reported week: the newest is
+    kept, and it costs one extra page, not the whole lookback."""
+    respx.get(BOM_WEEKLY_URL).mock(return_value=httpx.Response(200, text=_two_week_index()))
+    respx.get(f"{BOM_WEEKLY_URL}2026W48/").mock(
+        return_value=httpx.Response(200, text=_chart_with_rows(HALF_REPORTED_ROWS))
+    )
+    respx.get(f"{BOM_WEEKLY_URL}2026W47/").mock(
+        return_value=httpx.Response(200, text=_chart_with_rows(HALF_REPORTED_ROWS + 1))
+    )
+    older = respx.get(f"{BOM_WEEKLY_URL}2026W46/").mock(
+        return_value=httpx.Response(200, text=_fixture_html())
+    )
+
+    resolved, entries = await fetch_weekly_chart(snapshot_dir=tmp_path / "sf", top_n=TOP_N)
+
+    assert (resolved, len(entries)) == ("2026W48", HALF_REPORTED_ROWS)
+    assert not older.called
+
+
+@respx.mock
+async def test_a_short_week_beats_an_older_week_with_no_chart(tmp_path: Path) -> None:
+    respx.get(BOM_WEEKLY_URL).mock(return_value=httpx.Response(200, text=_two_week_index()))
+    respx.get(f"{BOM_WEEKLY_URL}2026W48/").mock(
+        return_value=httpx.Response(200, text=_chart_with_rows(HALF_REPORTED_ROWS))
+    )
+    respx.get(f"{BOM_WEEKLY_URL}2026W47/").mock(
+        return_value=httpx.Response(200, text="<html><body>no table</body></html>")
+    )
+
+    resolved, entries = await fetch_weekly_chart(snapshot_dir=tmp_path / "sf", top_n=TOP_N)
+
+    assert (resolved, len(entries)) == ("2026W48", HALF_REPORTED_ROWS)
+
+
 def _index_html(latest: str) -> str:
     """Mojo's /weekly/ index as `find_latest_week` reads it: links named by week id."""
     return f'<html><body><a href="/weekly/{latest}/">latest</a></body></html>'
 
 
+LONG_AFTER_W39 = date(2026, 12, 1)
+DAY_AFTER_W39 = date(2026, 10, 2)  # Friday: W39 (25/9-1/10) ended yesterday
+
+
 @respx.mock
-async def test_specific_week_with_no_data_errors_without_fallback(tmp_path: Path) -> None:
-    # A picked/re-run week with no chart must error honestly, NOT fall back to another week.
-    # Mojo's index lists a NEWER week, so this one is out and genuinely empty: a real
-    # failure, stored as one — not mistaken for a week that is merely not out yet.
-    respx.get(BOM_WEEKLY_URL).mock(
-        return_value=httpx.Response(200, text=_index_html("2026W29"))
-    )
+async def test_specific_week_with_no_data_errors_without_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A picked/re-run week with no chart must error honestly, NOT fall back to another week.
+    Long over, it is a real gap — stored as one, not mistaken for a week not out yet."""
+    monkeypatch.setattr(boxoffice, "_today", lambda: LONG_AFTER_W39)
     thin = respx.get(f"{BOM_WEEKLY_URL}2026W28/").mock(
         return_value=httpx.Response(200, text=_thin_chart_html())
     )
@@ -288,13 +378,14 @@ async def test_specific_week_with_no_data_errors_without_fallback(tmp_path: Path
 
 
 @respx.mock
-async def test_a_week_mojo_has_not_published_is_not_a_scrape_failure(tmp_path: Path) -> None:
-    """A week newer than anything Mojo's index lists is not out yet. It must come back as
-    its own error — the pipeline stores nothing for it, so the week stays free to be
-    fetched once Mojo has it — and it is not a layout problem, so no failure snapshot."""
-    respx.get(BOM_WEEKLY_URL).mock(
-        return_value=httpx.Response(200, text=_index_html("2026W38"))
-    )
+async def test_a_week_mojo_has_not_published_is_not_a_scrape_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A week that ended yesterday is not out yet. It must come back as its own error — the
+    pipeline stores nothing for it, so the week stays free to be fetched once Mojo has it —
+    and it is not a layout problem, so no failure snapshot. Mojo's index is not asked: it
+    links weeks that have not even begun, which is what stored such a week as a failure."""
+    monkeypatch.setattr(boxoffice, "_today", lambda: DAY_AFTER_W39)
     respx.get(f"{BOM_WEEKLY_URL}2026W39/").mock(
         return_value=httpx.Response(200, text="<html><body><h1>No data</h1></body></html>")
     )
@@ -304,19 +395,20 @@ async def test_a_week_mojo_has_not_published_is_not_a_scrape_failure(tmp_path: P
     assert not snapshots.exists() or not any(snapshots.iterdir())
 
 
-@respx.mock
-async def test_an_unreadable_index_falls_back_to_the_honest_no_data_error(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("area", "today", "may_be_coming"),
+    [
+        (DOMESTIC_REGION, date(2026, 10, 8), True),  # a week after Thursday 1/10
+        (DOMESTIC_REGION, date(2026, 10, 9), False),
+        ("GB", date(2026, 10, 4), True),  # a week after Sunday 27/9
+        ("GB", date(2026, 10, 5), False),
+        (DOMESTIC_REGION, date(2026, 9, 20), True),  # before it has even begun
+    ],
+)
+def test_a_week_with_no_chart_is_awaited_for_a_week_after_its_last_day(
+    area: str, today: date, may_be_coming: bool
 ) -> None:
-    """If the index cannot be read we cannot say "not out yet", so the week keeps the
-    plain no-data failure it always had rather than being guessed into either."""
-    respx.get(BOM_WEEKLY_URL).mock(side_effect=httpx.ConnectError("unreachable"))
-    respx.get(f"{BOM_WEEKLY_URL}2026W39/").mock(
-        return_value=httpx.Response(200, text="<html><body><h1>No data</h1></body></html>")
-    )
-    with pytest.raises(ScrapeError, match="No box-office data available") as err:
-        await fetch_weekly_chart(snapshot_dir=tmp_path / "sf", week="2026W39")
-    assert not isinstance(err.value, WeekNotPublishedError)
+    assert boxoffice._may_still_be_published("2026W39", area, today) is may_be_coming
 
 
 def test_next_week_id() -> None:

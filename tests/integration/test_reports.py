@@ -32,7 +32,7 @@ from app.services.reports import (
 from app.services.scheduler import BoxMediaScheduler
 from app.web import reports as report_routes
 from app.web.deps import format_timestamp
-from app.web.reports import NEVER_RAN
+from app.web.reports import NEVER_RAN, WEEK_NOT_FINISHED_STATUS
 from tests.conftest import AppHarness, fetch_queued_posters
 
 STEP12_URL = "http://step12.radarr:7878"
@@ -2083,6 +2083,24 @@ def test_a_week_mojo_has_not_published_is_refused_and_nothing_is_stored(
     assert len(harness.client.app.state.reports.list_reports()) == before
     page = harness.client.get("/reports?status=week_not_published").text
     assert "hasn’t published that week yet" in page
+
+
+def test_a_regional_weekend_can_be_rerun_once_its_sunday_is_over(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Weekend 13-15/11 on the GB chart, re-run on Tuesday 17/11. The weekly rule refused
+    it as unfinished until Friday 20/11."""
+    harness.activate()
+    filters = harness.client.app.state.filters
+    filters.save(filters.load().model_copy(update={"boxoffice_region": "GB"}))
+    monkeypatch.setattr("app.web.reports._today", lambda: date(2026, 11, 17))
+
+    # No Radarr connection, so the run stops before fetching anything; it got past the guard.
+    response = harness.client.post("/run", data={"week": "2026W46"}, follow_redirects=False)
+
+    assert WEEK_NOT_FINISHED_STATUS not in response.headers["location"]
+    page = harness.client.get("/reports").text
+    assert 'value="2026-11-13"' in page  # the picker opens on that weekend's Friday
 
 
 def test_the_picker_opens_on_the_last_finished_week_and_greys_out_later_dates(
