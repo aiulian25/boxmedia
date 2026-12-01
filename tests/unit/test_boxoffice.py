@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date
 from pathlib import Path
 
@@ -1216,3 +1217,17 @@ def test_a_mangled_fixture_row_fails_and_is_snapshot_worthy() -> None:
     with pytest.raises(ScrapeError, match="rank 1"):
         parse_chart(head + marker + tail[closing:])
 
+
+
+def test_no_app_code_reaches_soupsieves_selector_engine() -> None:
+    """soupsieve 2.10 still carries three advisories, all in CSS selector compiling and
+    matching; their fixed releases need Python 3.11.5, and the distroless runtime has 3.11.2.
+    They stay unreachable only while nothing here calls the selector API — this keeps it so."""
+    app_dir = Path(__file__).resolve().parents[2] / "app"
+    selector_calls = re.compile(r"\.select(_one)?\(|soupsieve|\.css\.")
+    offenders = [
+        str(path.relative_to(app_dir))
+        for path in app_dir.rglob("*.py")
+        if selector_calls.search(path.read_text(encoding="utf-8"))
+    ]
+    assert offenders == []
