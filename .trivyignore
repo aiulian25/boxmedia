@@ -1,9 +1,10 @@
 # Documented waivers for the Trivy image scan (Step 23).
 #
-# Every entry below is a HIGH-severity CVE in a Debian 12 OS package that ships
-# inside the pinned distroless base image (gcr.io/distroless/python3-debian12:
-# nonroot). They are NOT in BoxMedia's own code or Python dependencies. Nothing here
-# waives those: pip-audit and this scan judge them afresh on every run, and a clean
+# Every entry below, except the soupsieve group at the end, is a HIGH-severity CVE in
+# a Debian 12 OS package that ships inside the pinned distroless base image
+# (gcr.io/distroless/python3-debian12:nonroot). They are NOT in BoxMedia's own code or
+# Python dependencies. Nothing else here waives those: pip-audit and this scan judge
+# them afresh on every run, and a clean
 # result holds only for that run (certifi 2026.7.22 passed until PYSEC-2026-4320 was
 # published on 2026-10-20). Re-pulling the base on 2026-11-02 returned the same
 # digest, so this was the newest distroless build available that day — the Debian
@@ -37,3 +38,47 @@ CVE-2026-45186
 CVE-2026-66046
 CVE-2026-76957
 CVE-2026-93990
+
+# --- Added 01/12/2026, for 1.6.1 ---------------------------------------------------------
+# Re-pulling the base on 01/12/2026 returned the same digest as on 02/11/2026: a month with
+# no distroless rebuild. 1.6.0 shipped with the first eight below red rather than waived; the
+# owner's call was to wait a little for a new base, then waive them with a dated note if none
+# arrived. Each was checked in the 1.6.1 image, not assumed:
+#   - CVE-2026-19445 (server-side SSLContext sni_callback): uvicorn serves plain HTTP behind
+#     the reverse proxy, and nothing creates a server-side TLS context.
+#   - CVE-2026-19553 (wrap_bio without server_hostname): the only TLS client is httpx, and
+#     httpcore always passes server_hostname, the case the advisory names as not affected.
+#   - CVE-2026-3644 (http.cookies Morsel.update, |=, unpickling, js_output): the app never
+#     imports http.cookies, and Starlette's set_cookie uses none of those paths.
+#   - CVE-2026-8328 (ftplib.ftpcp): ftplib is never imported.
+#   - CVE-2026-84782 (OpenSSL DTLS retransmission): nothing speaks DTLS.
+#   - CVE-2026-77214 (libexpat XML_ParseBuffer): expat is never loaded; importing every app
+#     module in the image still leaves no pyexpat or xml.* module (see the libexpat note).
+# Reachable, but only from the configured chart source. Accepted, NOT unreachable:
+#   - CVE-2026-15308 (html.parser CPU denial of service) and CVE-2025-69534 (html.parser
+#     AssertionError on malformed markup). parse_chart hands Box Office Mojo's pages, fetched
+#     over verified TLS from BM_BOXOFFICE_URL, to BeautifulSoup's html.parser. Only that site,
+#     or a server the admin points BM_BOXOFFICE_URL at, can send the markup. The worst case is
+#     the app stalling while one chart parses; bs4 4.12.3 turns the AssertionError into
+#     ParserRejectedMarkup, so the second costs that run, not the process.
+CVE-2026-19445
+CVE-2026-19553
+CVE-2026-3644
+CVE-2026-8328
+CVE-2026-84782
+CVE-2026-77214
+CVE-2026-15308
+CVE-2025-69534
+# zlib1g, new on 01/12/2026. Verified unreachable: gz_write() is zlib's gzFile API. In the
+# image, the only binary that links libz is python3.11, and it imports only deflate*,
+# inflate*, crc32, adler32 and zlibVersion, never a gz* function. Python's gzip and tarfile
+# write the gzip format themselves on top of deflate, and no bundled wheel imports gz*.
+CVE-2026-85091
+# soupsieve 2.10, a Python dependency, so an exception to the OS-only rule above. The fixed
+# releases (3.0.2, 4.0) require Python >= 3.11.5; the distroless runtime ships 3.11.2, and
+# 2.10 is the newest release it can install. Verified unreachable: both need a CSS selector
+# (select(), select_one(), soupsieve.compile()), and BoxMedia uses none; its HTML is walked
+# with find/find_all. tests/unit/test_boxoffice.py fails if a selector call ever appears.
+# scripts/check.sh waives the same advisories for pip-audit, by their GHSA ids.
+CVE-2026-126190
+CVE-2026-126191
