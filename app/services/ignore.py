@@ -8,6 +8,7 @@ entries Radarr couldn't identify.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -103,6 +104,9 @@ class IgnoreStore:
     def __init__(self, config_dir: Path, *, audit: AuditLog) -> None:
         self._path = config_dir / IGNORE_FILENAME
         self._audit = audit
+        # Held from the read to the write. The ignore routes are sync, so they run on the
+        # thread pool, and two of them reading the same list each saved theirs — one lost.
+        self._lock = threading.Lock()
 
     def _load(self) -> list[IgnoredMovie]:
         if not self._path.exists():
@@ -167,15 +171,16 @@ class IgnoreStore:
             # Write-strict, read-tolerant: the form submits one of two, and anything else
             # is a bug or an attack rather than something to store.
             raise ValueError(f"unknown ignore kind: {kind!r}")
-        if self.is_ignored(tmdb_id, normalized_title, kind):
-            return
-        movies = self._load()
-        movies.append(
-            IgnoredMovie(
-                tmdb_id=tmdb_id, title=title, normalized_title=normalized_title, kind=kind
+        with self._lock:
+            if self.is_ignored(tmdb_id, normalized_title, kind):
+                return
+            movies = self._load()
+            movies.append(
+                IgnoredMovie(
+                    tmdb_id=tmdb_id, title=title, normalized_title=normalized_title, kind=kind
+                )
             )
-        )
-        self._save(movies)
+            self._save(movies)
         self._audit.record(IGNORE_ADDED, title=title, tmdb_id=tmdb_id, kind=kind)
 
     def remove(
@@ -190,10 +195,10 @@ class IgnoreStore:
                 return False
             return movie.normalized_title != normalized_title
 
-        movies = self._load()
-        remaining = [movie for movie in movies if keep(movie)]
-        if len(remaining) != len(movies):
+        with self._lock:
+            movies = self._load()
+            remaining = [movie for movie in movies if keep(movie)]
+            if len(remaining) == len(movies):
+                return
             self._save(remaining)
-            self._audit.record(
-                IGNORE_REMOVED, title=normalized_title, tmdb_id=tmdb_id, kind=kind
-            )
+        self._audit.record(IGNORE_REMOVED, title=normalized_title, tmdb_id=tmdb_id, kind=kind)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import pytest
@@ -169,3 +170,35 @@ def test_dedupe_no_longer_swallows_a_different_film_with_the_same_title(
 
     assert len(store.list_ignored()) == 2
     assert {movie.tmdb_id for movie in store.list_ignored()} == {1234, 5678}
+
+
+def test_two_concurrent_ignores_keep_both(tmp_path: Path) -> None:
+    """The ignore routes run on the thread pool. Two that read the list before either wrote
+    it each saved their own copy, and one ignore was silently lost."""
+    store = IgnoreStore(tmp_path, audit=AuditLog(tmp_path / "audit.jsonl"))
+    real_load = store._load
+    both_read = threading.Barrier(2)
+    overlap_window = 0.5
+
+    def load_then_linger() -> list:
+        entries = real_load()
+        try:  # without the store's lock both threads meet here, each holding a stale list
+            both_read.wait(timeout=overlap_window)
+        except threading.BrokenBarrierError:
+            pass  # with it, the second reader waits outside, so the first lingers alone
+        return entries
+
+    store._load = load_then_linger
+    workers = [
+        threading.Thread(target=store.add, kwargs={
+            "tmdb_id": tmdb_id, "title": f"Film {tmdb_id}", "normalized_title": f"film {tmdb_id}",
+        })
+        for tmdb_id in (101, 202)
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    store._load = real_load
+
+    assert sorted(entry.tmdb_id for entry in store.list_ignored()) == [101, 202]
