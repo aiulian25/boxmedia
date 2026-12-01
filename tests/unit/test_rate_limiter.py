@@ -13,16 +13,16 @@ def test_locks_after_max_attempts() -> None:
     assert limiter.record_failure(IP_A) is False
     assert limiter.record_failure(IP_A) is False
     assert limiter.record_failure(IP_A) is True  # third failure locks
-    assert limiter.is_locked(IP_A) is True
+    assert limiter.begin_attempt(IP_A) is False
 
 
 def test_lockout_is_per_key() -> None:
     limiter = LoginRateLimiter(max_attempts=2)
     limiter.record_failure(IP_A)
     limiter.record_failure(IP_A)
-    assert limiter.is_locked(IP_A) is True
+    assert limiter.begin_attempt(IP_A) is False
     # A different client (real IP via --proxy-headers) is unaffected.
-    assert limiter.is_locked(IP_B) is False
+    assert limiter.begin_attempt(IP_B) is True
 
 
 def test_reset_clears_failures() -> None:
@@ -30,7 +30,7 @@ def test_reset_clears_failures() -> None:
     limiter.record_failure(IP_A)
     limiter.reset(IP_A)
     assert limiter.record_failure(IP_A) is False  # counter started over
-    assert limiter.is_locked(IP_A) is False
+    assert limiter.begin_attempt(IP_A) is True
 
 
 def test_failure_window_expires() -> None:
@@ -43,7 +43,7 @@ def test_failure_window_expires() -> None:
     assert limiter.record_failure(IP_A) is False  # 2nd
     clock[0] = 10.0  # past the 5s window -> the stale count resets
     assert limiter.record_failure(IP_A) is False  # counts as the 1st of a fresh window
-    assert limiter.is_locked(IP_A) is False  # not locked despite three total failures
+    assert limiter.begin_attempt(IP_A) is True  # not locked despite three total failures
 
 
 def test_expired_entries_purged_when_maps_grow() -> None:
@@ -60,3 +60,35 @@ def test_expired_entries_purged_when_maps_grow() -> None:
     clock[0] = 100.0  # advance well past the 1s window -> all prior entries are expired
     limiter.record_failure("172.16.0.1")
     assert len(limiter._failures) <= MAX_TRACKED_KEYS
+
+
+def test_attempts_in_flight_count_against_the_limit() -> None:
+    """A burst sent at once: each claim is taken before any verification has failed."""
+    limiter = LoginRateLimiter(max_attempts=3)
+    claims = [limiter.begin_attempt(IP_A) for _ in range(10)]
+    assert claims == [True, True, True] + [False] * 7
+
+
+def test_a_returned_claim_frees_its_place() -> None:
+    limiter = LoginRateLimiter(max_attempts=2)
+    assert limiter.begin_attempt(IP_A) is True
+    assert limiter.begin_attempt(IP_A) is True
+    assert limiter.begin_attempt(IP_A) is False
+    limiter.end_attempt(IP_A)  # a sign-in that succeeded, or a request that died
+    assert limiter.begin_attempt(IP_A) is True
+    assert limiter._in_flight == {IP_A: 2}
+
+
+def test_failures_and_claims_together_reach_the_limit() -> None:
+    limiter = LoginRateLimiter(max_attempts=3)
+    limiter.record_failure(IP_A)
+    limiter.record_failure(IP_A)
+    assert limiter.begin_attempt(IP_A) is True  # the third and last
+    assert limiter.begin_attempt(IP_A) is False
+
+
+def test_a_finished_claim_leaves_nothing_behind() -> None:
+    limiter = LoginRateLimiter()
+    limiter.begin_attempt(IP_A)
+    limiter.end_attempt(IP_A)
+    assert limiter._in_flight == {}

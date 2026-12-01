@@ -40,10 +40,29 @@ PASSWORD_MIN_LENGTH = 12
 _PASSWORD_ALPHABET = string.ascii_letters + string.digits
 
 _hasher = PasswordHasher()
+# Argon2 holds its memory cost (64 MiB here) for every hash in flight, and sign-ins run on a
+# thread pool where it releases the GIL: seven wrong passwords sent at once took the 256 MiB
+# container past its limit, and the restart forgot every lockout. One at a time — a single
+# admin never notices the queue, and nothing an anonymous burst does can cost more than one.
+MAX_CONCURRENT_PASSWORD_HASHES = 1
+_hashing_slots = threading.BoundedSemaphore(MAX_CONCURRENT_PASSWORD_HASHES)
+
+
+def _hash(password: str) -> str:
+    with _hashing_slots:
+        return _hasher.hash(password)
+
+
+def _verify(password_hash: str, password: str) -> None:
+    """Raises VerifyMismatchError for a wrong password, exactly as the hasher does."""
+    with _hashing_slots:
+        _hasher.verify(password_hash, password)
+
+
 # Verified against, never matched: gives a wrong USERNAME the same Argon2 cost as a wrong
 # PASSWORD. Built by the same hasher as real passwords, so the two can never drift apart
 # in time/memory cost. Hashed once at import (~50ms of startup), not per request.
-_DUMMY_HASH = _hasher.hash("boxmedia-timing-equalizer")
+_DUMMY_HASH = _hash("boxmedia-timing-equalizer")
 
 
 class PasswordPolicyError(ValueError):
@@ -103,7 +122,7 @@ def burn_password_check(password: str) -> None:
     the point of being able to rename the account.
     """
     try:
-        _hasher.verify(_DUMMY_HASH, password)
+        _verify(_DUMMY_HASH, password)
     except VerifyMismatchError:
         pass
 
@@ -201,7 +220,7 @@ class UserStore:
             username=DEFAULT_USERNAME,
             display_name=DEFAULT_DISPLAY_NAME,
             email=DEFAULT_EMAIL,
-            password_hash=_hasher.hash(password),
+            password_hash=_hash(password),
             must_change_password=True,
             password_changed_at=None,
         )
@@ -230,18 +249,18 @@ class UserStore:
     def verify_password(self, password: str) -> bool:
         user = self.load()
         try:
-            _hasher.verify(user.password_hash, password)
+            _verify(user.password_hash, password)
         except VerifyMismatchError:
             return False
         if _hasher.check_needs_rehash(user.password_hash):
-            user.password_hash = _hasher.hash(password)
+            user.password_hash = _hash(password)
             self.save(user)
         return True
 
     def set_password(self, new_password: str, *, clear_forced_change: bool = True) -> None:
         validate_password_policy(new_password)
         user = self.load()
-        user.password_hash = _hasher.hash(new_password)
+        user.password_hash = _hash(new_password)
         user.password_changed_at = datetime.now(UTC).isoformat()
         if clear_forced_change:
             user.must_change_password = False
@@ -257,7 +276,7 @@ class UserStore:
         the lock so a queued request does not wait out Argon2 as well.
         """
         validate_password_policy(new_password)
-        password_hash = _hasher.hash(new_password)
+        password_hash = _hash(new_password)
         with self._forced_change_lock:
             user = self.load()
             if not user.must_change_password:

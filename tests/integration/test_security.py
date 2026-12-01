@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 from tests.conftest import AppHarness, build_harness
 
@@ -39,6 +40,25 @@ def test_login_lockout_after_five_failures(harness: AppHarness) -> None:
         follow_redirects=False,
     )
     assert still_locked.status_code == 429
+
+
+def test_a_burst_of_guesses_gets_no_more_tries_than_the_limit(tmp_path) -> None:  # noqa: ANN001
+    """Sent at once, every guess used to pass the lockout check before any had failed:
+    thirty were verified against a limit of five."""
+    limit, burst = 3, 12
+    harness = build_harness(tmp_path, login_max_attempts=limit)
+
+    def guess(_: int) -> int:
+        return harness.client.post(
+            "/login", data={"username": "admin", "password": "wrong"}, follow_redirects=False
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=burst) as pool:
+        codes = sorted(pool.map(guess, range(burst)))
+
+    assert codes.count(401) <= limit
+    assert codes.count(429) >= burst - limit
+    assert "\n".join(harness.audit_lines()).count("login_failure") <= limit
 
 
 def test_cross_origin_post_rejected(harness: AppHarness) -> None:

@@ -18,6 +18,7 @@ from app.services.users import (
     ForcedChangeNotPendingError,
     PasswordPolicyError,
     User,
+    UserStore,
     burn_password_check,
 )
 from app.web.deps import client_ip, current_user, render
@@ -122,6 +123,15 @@ def login_form(request: Request) -> object:
     return render(request, "login.html", error=None, first_run=first_run, notice=notice)
 
 
+def _credentials_match(users: UserStore, username: str, password: str) -> bool:
+    """Both branches cost the same: verifying only when the username matches would leak
+    which half of the credential was wrong (see burn_password_check)."""
+    if users.exists() and username == users.load().username:
+        return users.verify_password(password)
+    burn_password_check(password)
+    return False
+
+
 @router.post(LOGIN_PATH)
 def login_submit(
     request: Request,
@@ -134,25 +144,21 @@ def login_submit(
     ip = client_ip(request)
     limiter_key = ip or "unknown"
 
-    if limiter.is_locked(limiter_key):
+    if not limiter.begin_attempt(limiter_key):
         audit.record(AuditAction.LOGIN_LOCKED, actor=username, source_ip=ip)
         return render(
             request, "login.html", status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             error="Too many failed attempts. Try again later.",
         )
-
-    # Both branches must cost the same: verifying only when the username matches would
-    # leak which half of the credential was wrong (see burn_password_check).
-    account_matches = users.exists() and username == users.load().username
-    if account_matches:
-        ok = users.verify_password(password)
-    else:
-        burn_password_check(password)
-        ok = False
+    try:
+        ok = _credentials_match(users, username, password)
+        if not ok:
+            audit.record(AuditAction.LOGIN_FAILURE, actor=username, source_ip=ip)
+            if limiter.record_failure(limiter_key):
+                audit.record(AuditAction.LOGIN_LOCKED, actor=username, source_ip=ip)
+    finally:
+        limiter.end_attempt(limiter_key)
     if not ok:
-        audit.record(AuditAction.LOGIN_FAILURE, actor=username, source_ip=ip)
-        if limiter.record_failure(limiter_key):
-            audit.record(AuditAction.LOGIN_LOCKED, actor=username, source_ip=ip)
         return render(
             request, "login.html", status_code=status.HTTP_401_UNAUTHORIZED,
             error="Invalid username or password.",

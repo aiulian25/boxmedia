@@ -244,3 +244,30 @@ def test_forced_password_change_is_visible_immediately(store: UserStore) -> None
     assert store.load().must_change_password is True
     store.set_password(STRONG_PASSWORD)
     assert store.load().must_change_password is False
+
+
+def test_password_hashing_never_overlaps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each Argon2 hash holds its whole memory cost. Concurrent sign-ins must queue rather
+    than add up — seven at once took the 256 MiB container past its limit."""
+    from app.services import users
+
+    running, most = [0], [0]
+    counter = threading.Lock()
+
+    class _SlowHasher:
+        def verify(self, password_hash: str, password: str) -> None:
+            with counter:
+                running[0] += 1
+                most[0] = max(most[0], running[0])
+            time.sleep(READ_WINDOW_SECONDS)
+            with counter:
+                running[0] -= 1
+
+    monkeypatch.setattr(users, "_hasher", _SlowHasher())
+    workers = [threading.Thread(target=burn_password_check, args=("guess",)) for _ in range(8)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+
+    assert most[0] == users.MAX_CONCURRENT_PASSWORD_HASHES

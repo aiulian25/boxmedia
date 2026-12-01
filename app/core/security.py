@@ -135,20 +135,55 @@ class LoginRateLimiter:
         self._lock_seconds = lock_seconds
         self._failures: dict[str, tuple[int, float]] = {}
         self._locked_until: dict[str, float] = {}
+        # Attempts claimed and not yet returned. An entry lives only while a request is in
+        # its password check, so this map cannot grow past the number of requests in flight.
+        self._in_flight: dict[str, int] = {}
         self._lock = threading.Lock()
 
     def _now(self) -> float:
         return time.monotonic()
 
-    def is_locked(self, key: str) -> bool:
-        with self._lock:
-            until = self._locked_until.get(key)
-            if until is None:
-                return False
-            if until <= self._now():
-                del self._locked_until[key]
-                return False
+    def _locked(self, key: str, now: float) -> bool:
+        """Whether `key` is locked out, dropping a lock that has run out. Caller holds the lock."""
+        until = self._locked_until.get(key)
+        if until is None:
+            return False
+        if until > now:
             return True
+        del self._locked_until[key]
+        return False
+
+    def _failures_in_window(self, key: str, now: float) -> int:
+        count, window_start = self._failures.get(key, (0, now))
+        return 0 if now - window_start > self._window_seconds else count
+
+    def begin_attempt(self, key: str) -> bool:
+        """Claim one attempt for `key`, or refuse it. Every claim goes back via `end_attempt`.
+
+        Refused while locked out, and while the failures so far plus the attempts already in
+        flight reach the limit. Checking the lock and recording the failure are an Argon2
+        verification apart, so a burst sent at once used to pass the check together: thirty
+        guesses against a limit of five.
+        """
+        with self._lock:
+            now = self._now()
+            if self._locked(key, now):
+                return False
+            in_flight = self._in_flight.get(key, 0)
+            if self._failures_in_window(key, now) + in_flight >= self._max_attempts:
+                return False
+            self._in_flight[key] = in_flight + 1
+            return True
+
+    def end_attempt(self, key: str) -> None:
+        """Return a claim. Call it after `record_failure`, so the failure is counted before
+        the claim stops being: the other order leaves a moment where neither is."""
+        with self._lock:
+            remaining = self._in_flight.get(key, 0) - 1
+            if remaining > 0:
+                self._in_flight[key] = remaining
+                return
+            self._in_flight.pop(key, None)
 
     def record_failure(self, key: str) -> bool:
         """Record a failed attempt. Returns True if the key is now locked out."""
