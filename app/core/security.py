@@ -18,6 +18,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import PlainTextResponse
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 CSP = (
     "default-src 'self'; "
@@ -35,6 +36,12 @@ MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 DEFAULT_MAX_ATTEMPTS = 5
 DEFAULT_WINDOW_SECONDS = 300
 DEFAULT_LOCK_SECONDS = 900
+# The largest body an ordinary form may send. Every form here is a handful of short fields;
+# the one file upload gets its own allowance where the guard is installed.
+MAX_REQUEST_BODY_BYTES = 64 * 1024
+CONTENT_LENGTH_HEADER = b"content-length"
+BODY_TOO_LARGE_STATUS = 413
+BODY_TOO_LARGE_MESSAGE = "request body too large"
 # Opportunistically garbage-collect expired limiter entries once a map grows past this,
 # so distinct client IPs can't accumulate unboundedly in a long-lived process.
 MAX_TRACKED_KEYS = 1000
@@ -95,6 +102,73 @@ def csrf_valid(session_secret: str, session_id: str | None, supplied: str | None
     if not session_id or not supplied:
         return False
     return hmac.compare_digest(csrf_token_for(session_secret, session_id), supplied)
+
+
+class _BodyTooLargeError(Exception):
+    """A streamed body went past its limit — raised out of `receive` to stop the app reading."""
+
+
+def _declared_length(scope: Scope) -> int | None:
+    for name, value in scope["headers"]:
+        if name == CONTENT_LENGTH_HEADER:
+            return int(value) if value.isdigit() else None
+    return None
+
+
+class BodySizeLimit:
+    """Refuse a request body past its route's limit before the app has parsed any of it.
+
+    Without it an anonymous POST /login carrying a file part was spooled whole into TMPDIR,
+    which is the data volume: one held-open connection filled it, and every write the app
+    makes failed until the connection closed. A declared length is refused at once; a
+    chunked body is counted as it arrives and cut off at the limit.
+
+    Pure ASGI rather than `@app.middleware`: only this can replace the `receive` the app
+    reads its body from.
+    """
+
+    def __init__(self, app: ASGIApp, *, default_limit: int, limits_by_path: dict[str, int]) -> None:
+        self.app = app
+        self._default_limit = default_limit
+        self._limits_by_path = limits_by_path
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        limit = self._limits_by_path.get(scope["path"], self._default_limit)
+        declared = _declared_length(scope)
+        if declared is not None and declared > limit:
+            await _refuse_body(scope, receive, send)
+            return
+        received = 0
+        response_started = False
+
+        async def counted_receive() -> Message:
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > limit:
+                raise _BodyTooLargeError
+            return message
+
+        async def tracked_send(message: Message) -> None:
+            nonlocal response_started
+            response_started = response_started or message["type"] == "http.response.start"
+            await send(message)
+
+        try:
+            await self.app(scope, counted_receive, tracked_send)
+        except _BodyTooLargeError:
+            # Usually unreachable: the form parser turns any read failure into its own 400,
+            # which has already started the response. Either way nothing past the limit was read.
+            if not response_started:
+                await _refuse_body(scope, receive, send)
+
+
+async def _refuse_body(scope: Scope, receive: Receive, send: Send) -> None:
+    response = PlainTextResponse(BODY_TOO_LARGE_MESSAGE, status_code=BODY_TOO_LARGE_STATUS)
+    await response(scope, receive, send)
 
 
 def install(app: FastAPI) -> None:

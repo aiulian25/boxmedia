@@ -27,7 +27,7 @@ from app.services.apps import AppsStore
 from app.services.backfill import BackfillRunner
 from app.services.background import SingleFlight
 from app.services.backoff import RadarrBackoff
-from app.services.backup import BackupService
+from app.services.backup import MAX_UPLOAD_BYTES, BackupService
 from app.services.calendar import CalendarCache
 from app.services.corrections import CorrectionStore
 from app.services.discovery import DiscoverCache, DiscoveryStore
@@ -78,6 +78,9 @@ _VERSIONED_ASSETS = (
     ("css", "app.css"), ("js", "app.js"), ("img", "tmdb.svg"), ("logo.png",), (FAVICON_FILENAME,),
 )
 ASSET_VERSION_LENGTH = 8
+# What a multipart upload carries besides the file: boundaries, part headers and the CSRF
+# field. The backup's own cap is enforced on the file itself by the restore.
+MULTIPART_ENVELOPE_BYTES = 64 * 1024
 
 
 def _asset_version() -> str:
@@ -270,6 +273,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     _register_gate(app, settings)
     security.install(app)  # added after the gate → runs outermost (headers on all responses)
+    # Added last, so outermost of all: a body is measured before the gate or anything else
+    # gets to read it. The backup import is the one route that takes a file.
+    app.add_middleware(
+        security.BodySizeLimit,
+        default_limit=security.MAX_REQUEST_BODY_BYTES,
+        limits_by_path={
+            f"{settings.url_base}{settings_routes.BACKUP_IMPORT_PATH}": (
+                MAX_UPLOAD_BYTES + MULTIPART_ENVELOPE_BYTES
+            ),
+        },
+    )
 
     # Every router carries the CSRF guard, so a new mutating route is protected by
     # construction rather than by remembering to add a check to its handler.

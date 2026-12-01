@@ -306,9 +306,10 @@ def test_an_unauthenticated_login_cannot_write_a_huge_audit_entry(
     Bounding only the authenticated profile form would leave this open, and rotation
     means the damage is not a full disk but the loss of the real security history.
     """
+    # Huge, yet inside the request-size limit, so it reaches the handler and its audit line.
     harness.client.post(
         "/login",
-        data={"username": "x" * 100_000, "password": "wrong"},
+        data={"username": "x" * 50_000, "password": "wrong"},
         follow_redirects=False,
     )
 

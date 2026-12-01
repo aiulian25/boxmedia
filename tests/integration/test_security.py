@@ -5,7 +5,9 @@ from __future__ import annotations
 import re
 from concurrent.futures import ThreadPoolExecutor
 
-from tests.conftest import AppHarness, build_harness
+import pytest
+
+from tests.conftest import ACTIVE_PASSWORD, AppHarness, build_harness
 
 
 def test_security_headers_present(harness: AppHarness) -> None:
@@ -186,3 +188,64 @@ def test_lockout_threshold_follows_configuration(tmp_path) -> None:
     assert locked.status_code == 429  # even the CORRECT password is refused while locked
     assert "Too many failed attempts" in locked.text
     assert "login_locked" in "\n".join(harness.audit_lines())
+
+
+TWO_MEBIBYTES = 2 * 1024 * 1024
+
+
+def test_an_anonymous_upload_to_the_login_form_is_refused_unread(harness: AppHarness) -> None:
+    """A file part used to be spooled whole into TMPDIR — the data volume — before the
+    login handler ran: one held-open connection filled the disk."""
+    response = harness.client.post(
+        "/login",
+        data={"username": "admin", "password": "wrong"},
+        files={"blob": ("a.bin", b"\0" * TWO_MEBIBYTES)},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 413
+    assert "login_failure" not in "\n".join(harness.audit_lines())  # the handler never ran
+
+
+def test_a_chunked_body_is_cut_off_at_the_limit(harness: AppHarness) -> None:
+    """No Content-Length to refuse up front: the body is counted as it arrives."""
+    sent = [0]
+
+    def chunks():
+        for _ in range(TWO_MEBIBYTES // 4096):
+            sent[0] += 4096
+            yield b"x" * 4096
+
+    response = harness.client.post(
+        "/login",
+        content=chunks(),
+        headers={"content-type": "application/x-www-form-urlencoded"},
+        follow_redirects=False,
+    )
+
+    assert response.status_code in {400, 413}
+    assert "login_failure" not in "\n".join(harness.audit_lines())
+
+
+@pytest.mark.parametrize("url_base", ["", "/boxmedia"])
+def test_the_backup_import_keeps_its_own_allowance(tmp_path, url_base: str) -> None:  # noqa: ANN001
+    harness = build_harness(tmp_path, url_base=url_base)
+    harness.client.post(
+        f"{url_base}/login",
+        data={"username": "admin", "password": harness.bootstrap_password},
+        follow_redirects=False,
+    )
+    harness.client.post(
+        f"{url_base}/change-password",
+        data={"new_password": ACTIVE_PASSWORD, "confirm_password": ACTIVE_PASSWORD},
+        follow_redirects=False,
+    )
+
+    response = harness.client.post(
+        f"{url_base}/settings/backups/import",
+        files={"backup_file": ("big.backup", b"\0" * TWO_MEBIBYTES)},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 303  # reached the restore, which refuses it on its merits
+    assert "status=backup_" in response.headers["location"]

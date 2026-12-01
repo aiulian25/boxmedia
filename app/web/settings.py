@@ -140,6 +140,9 @@ TEST_CREDENTIALS_PATH = "/settings/apps/test"
 SERVER_TEST_CREDENTIALS_PATH = "/settings/media-server/test-credentials"
 DISCOVERY_PATH = "/settings/discovery"
 DISCOVERY_TEST_PATH = "/settings/discovery/test"
+# The one route that takes a file. Named, because the request-size guard in app.main gives it
+# the backup allowance and every other route a few kilobytes.
+BACKUP_IMPORT_PATH = "/settings/backups/import"
 # Radarr names itself in /system/status. Sonarr and Lidarr answer the same shape, so
 # without this an "it works" would be a lie about which app answered.
 RADARR_APP_NAME = "radarr"
@@ -1368,7 +1371,7 @@ def delete_backup(request: Request, name: str) -> RedirectResponse:
     return _redirect(request, SettingsStatus.BACKUP_DELETED)
 
 
-@router.post("/settings/backups/import")
+@router.post(BACKUP_IMPORT_PATH)
 def import_backup(request: Request, backup_file: UploadFile) -> RedirectResponse:
     # Sync def so FastAPI runs the CPU-heavy restore (decrypt/untar/checksum/swap) in the
     # threadpool instead of on the event loop. The file, not its bytes: restore_external copies
