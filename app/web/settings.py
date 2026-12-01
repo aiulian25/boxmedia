@@ -16,6 +16,7 @@ from pathlib import Path
 from fastapi import APIRouter, Form, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse, RedirectResponse
 
+from app import __version__
 from app.core.audit import AuditAction
 from app.core.filestore import dir_size_bytes
 from app.services import boxoffice
@@ -408,6 +409,7 @@ async def settings_page(request: Request) -> object:
         request,
         "settings.html",
         active_nav=NAV_KEY,
+        app_version=__version__,
         account=user,
         max_display_name_length=MAX_DISPLAY_NAME_LENGTH,
         max_app_name_length=MAX_APP_NAME_LENGTH,

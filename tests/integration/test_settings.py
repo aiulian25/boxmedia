@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 import httpx
 import respx
 
+from app import __version__
 from app.services.calendar import KIND_SERIES, STATE_MONITORED, CalendarEntry
 from app.web.settings import SettingsStatus
 from tests.conftest import AppHarness
@@ -1311,3 +1312,12 @@ def test_deleting_a_connection_removes_only_its_rows_at_once(harness: AppHarness
     harness.client.post(f"/settings/apps/{first}/delete", follow_redirects=False)
 
     assert _calendar_owners(harness) == {second}
+
+
+def test_the_page_says_which_version_is_running(harness: AppHarness) -> None:
+    harness.activate()
+
+    page = harness.client.get("/settings").text
+
+    assert f'<p class="field-note">BoxMedia {__version__}</p>' in page
+
