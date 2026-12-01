@@ -704,7 +704,7 @@ async def test_a_run_prunes_to_the_configured_retention(env) -> None:
 
 async def test_a_failed_run_prunes_to_the_same_number(env) -> None:
     """The failure path prunes too, and used to hardcode the same default the success
-    path did — both read the setting now."""
+    path did — both read the setting now. The failure itself takes no week's place."""
     radarr = _radarr()
     pipeline, reports_store = _build_pipeline(env, radarr, _config(), _chart())
     pipeline._report_keep = lambda: 5  # noqa: SLF001
@@ -718,7 +718,12 @@ async def test_a_failed_run_prunes_to_the_same_number(env) -> None:
 
     await pipeline.run(trigger=RunTrigger.SCHEDULED)
 
-    assert len(reports_store.list_reports()) == 5
+    remaining = reports_store.list_reports()
+    completed = sorted(report.week for report in remaining if report.status == RunStatus.OK)
+    assert completed == [f"2025W{week:02d}" for week in range(5, 10)]
+    assert [report.status for report in remaining if report.status != RunStatus.OK] == [
+        RunStatus.NO_APP
+    ]
 
 
 async def test_the_default_retention_is_the_stores_own(env) -> None:

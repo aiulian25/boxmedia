@@ -189,6 +189,22 @@ def _scope_of(movie: MovieResult, release_path: str | None, imdb_id: str | None)
     return SCOPE_UNVERIFIED
 
 
+def _freshest_per_week(reports: list[Report]) -> dict[str, Report]:
+    """The first report seen for each week label — the freshest, given newest run first."""
+    freshest: dict[str, Report] = {}
+    for report in reports:
+        freshest.setdefault(report.week, report)
+    return freshest
+
+
+def _older_than(week: str, oldest_kept: str | None) -> bool:
+    """Whether a real week falls before the oldest week retention keeps. A label that is not a
+    week ("current") and a history with no kept week have nothing to fall before."""
+    if oldest_kept is None or week_start(week) is None:
+        return False
+    return week < oldest_kept
+
+
 class ReportsStore:
     def __init__(self, history_dir: Path) -> None:
         self._dir = history_dir
@@ -331,14 +347,6 @@ class ReportsStore:
             if week_start(report.week) is not None:
                 failed.setdefault(report.week, report)
         return failed
-
-    def drop_failures_for_week(self, week: str) -> None:
-        """Remove a week's failed reports, as a newer failure replaces them. A week retried
-        for weeks must not fill the retention with copies of one failure and push real weeks
-        out. The latest keeps the error, and the audit log has a line for each attempt."""
-        for report in self.list_reports():
-            if report.week == week and report.status != RunStatus.OK:
-                self.delete(report.id)
 
     def completed_weeks(self, reports: list[Report] | None = None) -> list[Report]:
         """One report per real week that finished, newest week first.
@@ -506,9 +514,34 @@ class ReportsStore:
         return existed
 
     def prune(self, keep: int = MAX_REPORTS) -> None:
-        """Delete all but the newest `keep` reports (newest-first ordering)."""
-        for report in self.list_reports()[keep:]:
-            self.delete(report.id)
+        """Keep the newest `keep` WEEKS of charts, and only the failures still worth showing.
+
+        By week, never by when a report was written. A re-run or a backfilled week is written
+        last without being the newest week, so pruning by write time deleted a week from the
+        MIDDLE of the history — a hole the gap filler then fetched again, which pushed out the
+        next one, for ever.
+
+        A failure never takes a week's place. Each label keeps its latest failure only, and a
+        week's failure goes once the history has moved past that week. Counted against
+        retention, an outage that wrote one failure per check deleted a real week each time.
+        """
+        reports = self.list_reports()  # newest run first, so the first per label is freshest
+        charts = _freshest_per_week([report for report in reports if report.status == RunStatus.OK])
+        failures = _freshest_per_week(
+            [report for report in reports if report.status != RunStatus.OK]
+        )
+        kept_weeks = sorted(charts, reverse=True)[:keep]
+        real_weeks = [week for week in kept_weeks if week_start(week) is not None]
+        oldest_kept = min(real_weeks, default=None)
+        kept_ids = {charts[week].id for week in kept_weeks}
+        kept_ids.update(
+            failure.id
+            for week, failure in failures.items()
+            if not _older_than(week, oldest_kept)
+        )
+        for report in reports:
+            if report.id not in kept_ids:
+                self.delete(report.id)
 
     def latest(self) -> Report | None:
         reports = self.list_reports()

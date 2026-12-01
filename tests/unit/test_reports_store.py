@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from app.services.boxoffice import ChartScope
+from app.services.boxoffice import ChartScope, previous_week_id
 from app.services.reports import (
     MAX_BACKFILL_WEEKS,
     MAX_REPORTS,
@@ -42,24 +42,87 @@ def _movie(rank: int, title: str, gross: int) -> MovieResult:
     )
 
 
-def test_prune_keeps_only_newest(tmp_path: Path) -> None:
+def _weeks_back(newest: str, count: int) -> list[str]:
+    """`count` consecutive week ids ending at `newest`, oldest first."""
+    weeks = [newest]
+    while len(weeks) < count:
+        weeks.append(previous_week_id(weeks[-1]))
+    return weeks[::-1]
+
+
+def test_prune_keeps_only_the_newest_weeks(tmp_path: Path) -> None:
     store = ReportsStore(tmp_path)
-    total = MAX_REPORTS + 10
-    for index in range(total):
-        store.save(_report(index))
-    assert len(store.list_reports()) == total  # nothing pruned until asked
+    weeks = _weeks_back("2026W44", MAX_REPORTS + 10)
+    for index, week in enumerate(weeks):
+        store.save(_report(index).model_copy(update={"week": week}))
+    assert len(store.list_reports()) == len(weeks)  # nothing pruned until asked
 
     store.prune()
+
+    assert sorted(report.week for report in store.list_reports()) == weeks[-MAX_REPORTS:]
+
+
+def test_prune_goes_by_week_not_by_when_a_report_was_written(tmp_path: Path) -> None:
+    """A re-run of the oldest week is written last. It is still the oldest week, and it is
+    the one that goes — not the week after it, which would leave a hole in the middle."""
+    store = ReportsStore(tmp_path)
+    weeks = _weeks_back("2026W44", 3)
+    for index, week in enumerate(weeks):
+        store.save(_report(index).model_copy(update={"week": week}))
+    store.save(_report(9).model_copy(update={"id": "report-rerun", "week": weeks[0]}))
+
+    store.prune(keep=2)
+
+    assert sorted(report.week for report in store.list_reports()) == weeks[1:]
+
+
+def test_prune_keeps_one_chart_per_week_the_freshest(tmp_path: Path) -> None:
+    store = ReportsStore(tmp_path)
+    store.save(_report(0).model_copy(update={"week": "2026W30"}))
+    store.save(_report(1).model_copy(update={"week": "2026W30"}))
+
+    store.prune()
+
+    assert [report.id for report in store.list_reports()] == ["report-0001"]
+
+
+def test_failures_never_take_a_weeks_place(tmp_path: Path) -> None:
+    """An outage writes a failure per check. None of them may push a real week out."""
+    store = ReportsStore(tmp_path)
+    weeks = _weeks_back("2026W44", 3)
+    for index, week in enumerate(weeks):
+        store.save(_report(index).model_copy(update={"week": week}))
+    for index in range(10, 20):
+        store.save(_report(index).model_copy(
+            update={"status": RunStatus.SCRAPE_FAILED, "week": "current"}
+        ))
+
+    store.prune(keep=3)
+
     remaining = store.list_reports()
-    assert len(remaining) == MAX_REPORTS
-    assert remaining[0].id == f"report-{total - 1:04d}"  # newest survives
-    assert remaining[-1].id == f"report-{total - MAX_REPORTS:04d}"  # oldest kept boundary
+    assert sorted(report.week for report in remaining if report.status == RunStatus.OK) == weeks
+    failures = [report.id for report in remaining if report.status != RunStatus.OK]
+    assert failures == ["report-0019"]  # the latest failure per label, and only that
+
+
+def test_a_failure_goes_once_the_history_has_moved_past_its_week(tmp_path: Path) -> None:
+    store = ReportsStore(tmp_path)
+    store.save(_report(0).model_copy(update={"week": "2026W30", "status": RunStatus.RADARR_FAILED}))
+    for index, week in enumerate(_weeks_back("2026W44", 2), start=1):
+        store.save(_report(index).model_copy(update={"week": week}))
+    store.save(_report(5).model_copy(update={"week": "2026W44", "status": RunStatus.SCRAPE_FAILED}))
+
+    store.prune(keep=2)
+
+    kept = {(report.week, report.status) for report in store.list_reports()}
+    assert ("2026W30", RunStatus.RADARR_FAILED) not in kept  # older than anything kept
+    assert ("2026W44", RunStatus.SCRAPE_FAILED) in kept  # inside the history: still news
 
 
 def test_prune_noop_below_cap(tmp_path: Path) -> None:
     store = ReportsStore(tmp_path)
-    for index in range(3):
-        store.save(_report(index))
+    for index, week in enumerate(_weeks_back("2026W44", 3)):
+        store.save(_report(index).model_copy(update={"week": week}))
     store.prune()
     assert len(store.list_reports()) == 3
 
@@ -410,17 +473,26 @@ def test_failed_weeks_are_those_with_nothing_but_a_failure(tmp_path: Path) -> No
     assert list(store.failed_weeks()) == ["2026W31"]
 
 
-def test_dropping_a_weeks_failures_leaves_its_chart_and_other_weeks(tmp_path: Path) -> None:
+def test_a_newer_failure_replaces_a_weeks_older_ones_and_nothing_else(tmp_path: Path) -> None:
+    older = _gap_report("2026W31", status=RunStatus.SCRAPE_FAILED)
+    newer = older.model_copy(
+        update={"id": "report-2026W31-newer", "run_at": "2026-08-15T00:00:00+00:00"}
+    )
     store = _store_with(tmp_path, [
         _gap_report("2026W30"),
         _gap_report("2026W30", status=RunStatus.SCRAPE_FAILED),
-        _gap_report("2026W31", status=RunStatus.SCRAPE_FAILED),
+        older,
+        newer,
     ])
 
-    store.drop_failures_for_week("2026W30")
+    store.prune()
 
-    remaining = {(report.week, report.status) for report in store.list_reports()}
-    assert remaining == {("2026W30", RunStatus.OK), ("2026W31", RunStatus.SCRAPE_FAILED)}
+    remaining = {(report.week, report.id) for report in store.list_reports()}
+    assert remaining == {
+        ("2026W30", "report-2026W30-ok"),
+        ("2026W30", "report-2026W30-scra"),
+        ("2026W31", "report-2026W31-newer"),
+    }
 
 
 def test_the_unresolved_current_label_is_not_a_week(tmp_path: Path) -> None:

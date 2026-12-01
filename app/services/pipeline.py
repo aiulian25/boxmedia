@@ -625,9 +625,8 @@ class Pipeline:
             totals=ReportTotals(movies=0, matched=0),
             error=error,
         )
-        if week != boxoffice.CURRENT_WEEK:
-            self._reports.drop_failures_for_week(week)
         self._reports.save(report)
+        # Also what replaces this label's older failures: prune keeps one failure per label.
         self._reports.prune(config.report_keep)
         self._audit.record(AuditAction.PIPELINE_RUN, trigger=trigger, week=week, status=status)
         return report
