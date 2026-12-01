@@ -34,6 +34,11 @@ from app.services.upcoming import (
 FILTERS_SCHEMA_VERSION = 1
 FILTERS_FILENAME = "filters.yml"
 DEFAULT_SCHEDULE_INTERVAL_HOURS = 168  # weekly
+# Ceilings the scheduler can still turn into a date. Unbounded, a slip of the keyboard
+# (100000000 hours) was saved, then overflowed `datetime` on every start: a crash loop only
+# a hand edit of filters.yml could end. A year either way is already past any useful value.
+MAX_SCHEDULE_INTERVAL_HOURS = 24 * 365
+MAX_BACKUP_INTERVAL_DAYS = 365
 # How the unattended check is timed. The config owns its vocabulary, the way users.py owns
 # THEMES: the scheduler owns WHEN each mode fires, and this owns which modes exist.
 SCHEDULE_MODE_CADENCE = "mojo_cadence"
@@ -53,9 +58,13 @@ MAX_REPORT_KEEP = MAX_REPORT_RETENTION
 class FiltersConfig(BaseModel):
     quality_profile_id: int | None = None
     default_root_folder: str | None = None
-    schedule_interval_hours: int = Field(default=DEFAULT_SCHEDULE_INTERVAL_HOURS, ge=1)
+    schedule_interval_hours: int = Field(
+        default=DEFAULT_SCHEDULE_INTERVAL_HOURS, ge=1, le=MAX_SCHEDULE_INTERVAL_HOURS
+    )
     # Unattended encrypted snapshots. 0 days = off; retention bounds the disk they use.
-    backup_interval_days: int = Field(default=DEFAULT_BACKUP_INTERVAL_DAYS, ge=0)
+    backup_interval_days: int = Field(
+        default=DEFAULT_BACKUP_INTERVAL_DAYS, ge=0, le=MAX_BACKUP_INTERVAL_DAYS
+    )
     backup_keep: int = Field(default=DEFAULT_BACKUP_KEEP, ge=1)
     # How many chart positions a run records. Bounded, not free-form: the ceiling keeps
     # one run from hammering Box Office Mojo and Radarr.

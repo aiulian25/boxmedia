@@ -468,7 +468,7 @@
       </div>
       <div>
         <label for="schedule_interval_hours">Check interval (hours)</label>
-        <input id="schedule_interval_hours" name="schedule_interval_hours" type="number" min="1" value="{{ filters.schedule_interval_hours }}">
+        <input id="schedule_interval_hours" name="schedule_interval_hours" type="number" min="1" max="{{ schedule_interval_max }}" value="{{ filters.schedule_interval_hours }}">
         <p class="field-note">Used by the fixed-interval mode only. 168 is once a week, matching how often the chart itself changes.</p>
       </div>
       <div>
@@ -567,7 +567,7 @@
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <div>
         <label for="backup_interval_days">Create one every (days)</label>
-        <input id="backup_interval_days" name="backup_interval_days" type="number" min="0" value="{{ filters.backup_interval_days }}">
+        <input id="backup_interval_days" name="backup_interval_days" type="number" min="0" max="{{ backup_interval_max }}" value="{{ filters.backup_interval_days }}">
         <p class="field-note">{% if filters.backup_interval_days %}A snapshot is taken every {{ filters.backup_interval_days }} day(s).{% else %}Off — set a number of days to back up automatically.{% endif %}</p>
       </div>
       <div>

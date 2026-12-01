@@ -7,11 +7,14 @@ own card, because profile ids and folder paths mean nothing on another instance.
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from html import escape
 
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from app.main import create_app
 from app.services import boxoffice
 from app.services.boxoffice import (
     MAX_CHART_SIZE,
@@ -20,7 +23,9 @@ from app.services.boxoffice import (
     ScrapeError,
 )
 from app.services.filters import (
+    MAX_BACKUP_INTERVAL_DAYS,
     MAX_REPORT_KEEP,
+    MAX_SCHEDULE_INTERVAL_HOURS,
     MIN_REPORT_KEEP,
     SCHEDULE_MODE_CADENCE,
     SCHEDULE_MODE_INTERVAL,
@@ -122,6 +127,49 @@ def test_invalid_backup_schedule_is_rejected(harness: AppHarness) -> None:
     )
     assert SettingsStatus.BACKUP_SCHEDULE_INVALID in response.headers["location"]
     assert harness.client.app.state.filters.load().backup_interval_days == 0  # unchanged
+
+
+@pytest.mark.parametrize("form, fields, refused", [
+    ("/settings/filters",
+     {"schedule_mode": SCHEDULE_MODE_INTERVAL, "schedule_interval_hours": "100000000"},
+     SettingsStatus.FILTERS_INVALID),
+    ("/settings/backups/schedule", {"backup_interval_days": "1000000000", "backup_keep": "3"},
+     SettingsStatus.BACKUP_SCHEDULE_INVALID),
+])
+def test_a_schedule_the_scheduler_cannot_date_is_refused_unsaved(
+    harness: AppHarness, form: str, fields: dict, refused: str
+) -> None:
+    """Both used to be stored, then overflowed `datetime` on every start after."""
+    harness.activate()
+    before = harness.client.app.state.filters.load()
+
+    response = harness.client.post(form, data=fields, follow_redirects=False)
+
+    assert refused in response.headers["location"]
+    assert harness.client.app.state.filters.load() == before
+
+
+def test_the_longest_allowed_schedules_survive_a_restart(harness: AppHarness) -> None:
+    """The ceilings themselves must be dates the scheduler can make — through the real
+    lifespan, which no other test here starts."""
+    harness.client.app.state.filters.save(FiltersConfig(
+        schedule_mode=SCHEDULE_MODE_INTERVAL,
+        schedule_interval_hours=MAX_SCHEDULE_INTERVAL_HOURS,
+        backup_interval_days=MAX_BACKUP_INTERVAL_DAYS,
+    ))
+    harness.client.app.state.ingestion.record_attempt(datetime.now(UTC))
+
+    with TestClient(create_app(harness.settings)) as client:
+        assert client.get("/health").status_code == 200
+        assert client.app.state.scheduler.next_run_at() is not None
+
+
+def test_the_schedule_fields_show_their_ceilings(harness: AppHarness) -> None:
+    harness.activate()
+    page = harness.client.get("/settings").text
+
+    assert f'max="{MAX_SCHEDULE_INTERVAL_HOURS}"' in page
+    assert f'max="{MAX_BACKUP_INTERVAL_DAYS}"' in page
 
 
 def test_backup_schedule_defaults_to_off(harness: AppHarness) -> None:

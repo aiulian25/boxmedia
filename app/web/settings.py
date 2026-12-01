@@ -60,7 +60,9 @@ from app.services.filters import (
     DEFAULT_CHART_SIZE,
     DEFAULT_REPORT_KEEP,
     DEFAULT_SCHEDULE_INTERVAL_HOURS,
+    MAX_BACKUP_INTERVAL_DAYS,
     MAX_REPORT_KEEP,
+    MAX_SCHEDULE_INTERVAL_HOURS,
     MIN_REPORT_KEEP,
     SCHEDULE_MODE_CADENCE,
     SCHEDULE_MODES,
@@ -422,6 +424,8 @@ async def settings_page(request: Request) -> object:
             request.app.state.media_server.load()
         ),
         report_keep_bounds=(MIN_REPORT_KEEP, MAX_REPORT_KEEP),
+        schedule_interval_max=MAX_SCHEDULE_INTERVAL_HOURS,
+        backup_interval_max=MAX_BACKUP_INTERVAL_DAYS,
         options=options,
         backups=backups,
         storage=_storage_view(request),
