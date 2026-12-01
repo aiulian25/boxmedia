@@ -257,11 +257,12 @@ Then point a reverse proxy (nginx/Traefik/Caddy/Pangolin/Cloudflare) at
 `127.0.0.1:${BM_HOST_PORT}` (default `58546`) and terminate TLS there.
 
 Leave `BM_FORWARDED_ALLOW_IPS` commented out while the port stays on loopback: the
-compose file then trusts your proxy's `X-Forwarded-For`, which is what makes login
-lockout and the audit log record real client addresses instead of the proxy's. If you
-change the bind to `0.0.0.0`, set it to your proxy's address — with the port reachable
-off-host, trusting every peer would let anyone forge that header and give themselves a
-fresh rate-limit bucket per request.
+compose file then trusts `X-Forwarded-For` from Docker's bridge range (`172.16.0.0/12`),
+where your proxy's connection arrives from, which is what makes login lockout and the
+audit log record real client addresses instead of the proxy's. Set it to your proxy's
+address only if the proxy sits on a Docker network outside that range, or if you change
+the bind to `0.0.0.0`. Never set it to `*`: uvicorn then believes the leftmost address in
+the header, which the client writes itself — a fresh rate-limit bucket per guess.
 
 ## First run
 

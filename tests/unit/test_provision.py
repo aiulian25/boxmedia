@@ -347,10 +347,14 @@ def _host_port(compose: dict) -> str:
     return mapping.rsplit(":", 2)[-2]
 
 
-# The pairing every compose file has to get right: a loopback bind may trust every peer,
-# because every peer is then a process on the host; any wider bind may not.
 LOOPBACK_BIND = "127.0.0.1"
 TRUST_EVERY_PEER = "*"
+# Who connects in the proxy-header tests: the reverse proxy as the container sees it, a
+# machine on the LAN, and the visitor the proxy is forwarding for.
+DOCKER_BRIDGE_GATEWAY = "172.18.0.1"
+LAN_PEER = "192.168.1.50"
+REAL_CLIENT = "203.0.113.9"
+PROXY_PORT = 51000
 
 
 def _bind_address(compose: dict) -> str:
@@ -374,37 +378,51 @@ def _forwarded_allow_ips_default(compose: dict) -> str:
     return default.rstrip("}")
 
 
-def test_the_published_stack_trusts_its_loopback_proxy() -> None:
-    """Trust follows the bind, and the two are asserted TOGETHER so that changing either
-    one forces a look at the other.
-
-    On a loopback bind the only peers are processes on this host — the reverse proxy — so
-    `*` is what lets login lockout and the audit log see real client addresses. A
-    `127.0.0.1` default trusted NOTHING there: the proxy reaches the container through
-    Docker's NAT, so inside it the peer is the bridge gateway, and uvicorn ignored the
-    header and keyed every visitor in the world to one bucket.
-
-    On any wider bind the port is reachable off-host, so `*` would let anyone forge
-    X-Forwarded-For and take a fresh rate-limit bucket per request — an unbounded brute
-    force against the one admin account. That is why the dev stack, which publishes on
-    0.0.0.0 with nothing in front of it, must NOT carry the published stack's default.
-    """
-    # Both branches below are genuinely exercised: these two files bind differently.
+def test_no_stack_trusts_every_peer() -> None:
+    """`*` makes uvicorn believe the LEFTMOST X-Forwarded-For entry, and the client writes
+    that one itself — nginx and most proxies append the real address after whatever
+    arrived. That held even on the published stack's loopback bind, where only the proxy
+    can connect: the proxy forwards the client's header. A fresh lockout bucket per guess,
+    and a forged address in the audit log."""
+    # Both files are checked, and they bind differently on purpose.
     assert _bind_address(_compose()) == LOOPBACK_BIND
     assert _bind_address(_dev_compose()) != LOOPBACK_BIND
-
     for name, compose in (("published", _compose()), ("dev", _dev_compose())):
-        trusted = _forwarded_allow_ips_default(compose)
-        if _bind_address(compose) == LOOPBACK_BIND:
-            assert trusted == TRUST_EVERY_PEER, (
-                f"{name}: a loopback bind reaches the app only through the proxy, and a"
-                " narrower default trusts nothing at all"
-            )
-            continue
-        assert trusted != TRUST_EVERY_PEER, (
-            f"{name}: the port is reachable off-host, so trusting every peer would let"
-            " anyone forge X-Forwarded-For and evade the login lockout"
-        )
+        assert TRUST_EVERY_PEER not in _forwarded_allow_ips_default(compose).split(","), name
+
+
+async def _client_seen(trusted: str, peer: str, forwarded_for: str) -> str:
+    """The client address uvicorn hands the app, given who connected and what they sent."""
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    seen: dict[str, tuple[str, int]] = {}
+
+    async def app(scope, receive, send) -> None:  # noqa: ANN001
+        seen["client"] = scope["client"]
+
+    scope = {
+        "type": "http", "scheme": "http", "client": (peer, PROXY_PORT),
+        "headers": [(b"x-forwarded-for", forwarded_for.encode())],
+    }
+    await ProxyHeadersMiddleware(app, trusted_hosts=trusted)(scope, None, None)
+    return seen["client"][0]
+
+
+async def test_the_published_default_believes_only_what_the_proxy_appended() -> None:
+    trusted = _forwarded_allow_ips_default(_compose())
+    header = f"forged-by-the-client, {REAL_CLIENT}"
+
+    assert await _client_seen(trusted, DOCKER_BRIDGE_GATEWAY, header) == REAL_CLIENT
+    # Anything that is not the proxy cannot speak for the client at all.
+    assert await _client_seen(trusted, LAN_PEER, header) == LAN_PEER
+
+
+async def test_the_proxy_itself_is_never_taken_for_the_client() -> None:
+    """The failure the old 127.0.0.1 default had: the proxy reaches the container as the
+    bridge gateway, and an untrusted gateway keyed every visitor to one bucket."""
+    trusted = _forwarded_allow_ips_default(_compose())
+
+    assert await _client_seen(trusted, DOCKER_BRIDGE_GATEWAY, REAL_CLIENT) == REAL_CLIENT
 
 
 def test_the_reported_policy_matches_the_compose_that_applies_it() -> None:

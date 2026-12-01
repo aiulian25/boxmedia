@@ -34,11 +34,11 @@ DEFAULT_SESSION_TTL_HOURS = 12
 # test — this value exists so `python -m app.core.config` can report the deployed policy,
 # and a default that disagreed with the shipped compose would report a policy nobody has.
 #
-# `*` is correct for that file BECAUSE it publishes on loopback: the only peers are
-# processes on the host, i.e. the reverse proxy. docker-compose.dev.yml publishes on
-# 0.0.0.0 and therefore narrows it in its own file; a run of THAT stack with the variable
-# unset is the one case this summary reads wider than reality.
-DEFAULT_FORWARDED_ALLOW_IPS = "*"
+# Loopback plus Docker's bridge range, where the proxy's connection comes from. Never `*`:
+# trusting every peer makes uvicorn believe the leftmost X-Forwarded-For entry, which the
+# client writes itself. docker-compose.dev.yml publishes on 0.0.0.0 and narrows it further
+# in its own file.
+DEFAULT_FORWARDED_ALLOW_IPS = "127.0.0.1,172.16.0.0/12"
 # Box Office Mojo weekly chart URL. Deliberately mirrored by the boxoffice scraper's
 # BOM_WEEKLY_URL (kept in both layers) so core never imports the services layer.
 DEFAULT_BOXOFFICE_URL = "https://www.boxofficemojo.com/weekly/"
