@@ -232,8 +232,21 @@ def snapshot_from(libraries: dict[str, tuple[CachedSeries, ...]]) -> SeriesSnaps
     )
 
 
+@dataclass(frozen=True)
+class _Decoded:
+    """The cache file as read: each connection's series and when it was fetched."""
+
+    libraries: dict[str, tuple[CachedSeries, ...]]
+    fetched_at: dict[str, float]
+
+
 class SeriesLibraryCache:
-    """The last fetched Sonarr libraries on disk, per connection."""
+    """The last fetched Sonarr libraries on disk, per connection.
+
+    The file is decoded once for as long as it stays the same file (see `_decoded`). One
+    Library page used to decode it four times, and each freshness check rebuilt every
+    series to read one timestamp.
+    """
 
     def __init__(self, cache_dir: Path) -> None:
         self._path = cache_dir / SERIES_CACHE_FILENAME
@@ -245,6 +258,41 @@ class SeriesLibraryCache:
         # library is lost. Always taken BEFORE the filestore lock, never after, so
         # the pair cannot deadlock.
         self._lock = threading.Lock()
+        # The last decode and which file it was of. Every write here is a rename, so a
+        # changed file is a different one and this is not used for it.
+        self._memo: tuple[tuple[int, int, int] | None, _Decoded] | None = None
+
+    def _file_identity(self) -> tuple[int, int, int] | None:
+        try:
+            status = self._path.stat()
+        except OSError:
+            return None
+        return (status.st_ino, status.st_mtime_ns, status.st_size)
+
+    def _decoded(self) -> _Decoded:
+        """Everything in the file, decoded at most once per version of it.
+
+        The identity is taken before the read: a file replaced in between is remembered
+        under the older identity, so the next caller sees a mismatch and reads again.
+        """
+        identity = self._file_identity()
+        memo = self._memo
+        if memo is not None and memo[0] == identity:
+            return memo[1]
+        libraries: dict[str, tuple[CachedSeries, ...]] = {}
+        fetched_at: dict[str, float] = {}
+        for app_id, stored in self._load_document().items():
+            rows = stored.get(SERIES_KEY) if isinstance(stored, dict) else None
+            if not isinstance(rows, list):
+                continue
+            libraries[app_id] = tuple(
+                item for item in (_series_from_document(row) for row in rows) if item
+            )
+            moment = stored.get(FETCHED_AT_KEY)
+            fetched_at[app_id] = float(moment) if isinstance(moment, int | float) else 0.0
+        decoded = _Decoded(libraries, fetched_at)
+        self._memo = (identity, decoded)
+        return decoded
 
     def _load_document(self) -> dict:
         if not self._path.exists():
@@ -301,33 +349,19 @@ class SeriesLibraryCache:
         render wants a fresh one but will take stale over nothing when Sonarr is down,
         and a Refresh button wants none at all.
         """
-        stored = self._load_document().get(app_id)
-        if not isinstance(stored, dict):
+        decoded = self._decoded()
+        if app_id not in decoded.libraries:
             return None
-        rows = stored.get(SERIES_KEY)
-        if not isinstance(rows, list):
-            return None
-        series = tuple(
-            item for item in (_series_from_document(row) for row in rows) if item
-        )
-        fetched_at = stored.get(FETCHED_AT_KEY)
-        anchor = float(fetched_at) if isinstance(fetched_at, int | float) else 0.0
-        return series, anchor
+        return decoded.libraries[app_id], decoded.fetched_at[app_id]
 
     def load_all(self) -> dict[str, tuple[CachedSeries, ...]]:
-        """Every connection's library, in one read — `load` per connection re-reads the
-        file, and a page judges its cards against all of them at once."""
-        libraries = {}
-        for app_id in self._load_document():
-            loaded = self.load(app_id)
-            if loaded is not None:
-                libraries[app_id] = loaded[0]
-        return libraries
+        """Every connection's library. A page judges its cards against all of them at
+        once. A new dict each time, so a caller that edits it changes nobody else's."""
+        return dict(self._decoded().libraries)
 
     def last_read_at(self, app_id: str) -> float | None:
         """When this connection's library was last read successfully, if ever."""
-        loaded = self.load(app_id)
-        return (loaded[1] or None) if loaded is not None else None
+        return self._decoded().fetched_at.get(app_id) or None
 
     def snapshot(self) -> SeriesSnapshot:
         """Everything held, ready to judge a page against. Empty when nothing is cached,
@@ -337,10 +371,10 @@ class SeriesLibraryCache:
 
     def is_stale(self, app_id: str, ttl_seconds: float = SERIES_CACHE_TTL_SECONDS) -> bool:
         """Whether this connection is worth re-asking. Absent counts as stale."""
-        loaded = self.load(app_id)
-        if loaded is None:
+        fetched_at = self._decoded().fetched_at.get(app_id)
+        if fetched_at is None:
             return True
-        return (time.time() - loaded[1]) > ttl_seconds
+        return (time.time() - fetched_at) > ttl_seconds
 
     def poster_urls(self) -> set[str]:
         """Every poster the cached libraries reference, for the prune keep-set.

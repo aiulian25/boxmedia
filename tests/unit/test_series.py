@@ -402,3 +402,74 @@ def test_the_exact_id_on_the_second_connection_beats_a_guess_on_the_first(
 
     assert match.state == HOLDS_YES
     assert match.app_id == REMOTE
+
+
+# --- one decode of the file, shared by everything that reads it ---
+
+
+def _count_decodes(cache: SeriesLibraryCache, monkeypatch) -> list[int]:  # noqa: ANN001
+    decodes: list[int] = []
+    real = cache._load_document
+
+    def counted() -> dict:
+        decodes.append(1)
+        return real()
+
+    monkeypatch.setattr(cache, "_load_document", counted)
+    return decodes
+
+
+def test_every_question_a_page_asks_shares_one_decode(tmp_path: Path, monkeypatch) -> None:
+    """A Library page asked for the libraries, then each connection's freshness, then each
+    one's last read: the file was decoded for every one of them, and the freshness checks
+    rebuilt every series to read a single timestamp."""
+    cache = SeriesLibraryCache(tmp_path)
+    cache.save(LOCAL, (_sonarr_series(),))
+    cache.save(REMOTE, (_sonarr_series(sonarr_id=2, tvdb_id=99, title="Verdigris"),))
+    decodes = _count_decodes(cache, monkeypatch)
+
+    libraries = cache.load_all()
+    cache.snapshot()
+    answers = [
+        (cache.is_stale(app_id), cache.last_read_at(app_id), cache.load(app_id))
+        for app_id in (LOCAL, REMOTE, "app-never-seen")
+    ]
+
+    assert len(decodes) == 1
+    assert set(libraries) == {LOCAL, REMOTE}
+    assert [stale for stale, _, _ in answers] == [False, False, True]
+    assert answers[2][1:] == (None, None)
+
+
+def test_a_save_or_a_forget_is_seen_by_the_next_read(tmp_path: Path, monkeypatch) -> None:
+    """The decode is kept only while the file is the same file."""
+    cache = SeriesLibraryCache(tmp_path)
+    cache.save(LOCAL, (_sonarr_series(),))
+    assert set(cache.load_all()) == {LOCAL}
+
+    cache.save(REMOTE, (_sonarr_series(sonarr_id=2, tvdb_id=99, title="Verdigris"),))
+    after_save = set(cache.load_all())
+    cache.forget(LOCAL)
+
+    assert after_save == {LOCAL, REMOTE}
+    assert set(cache.load_all()) == {REMOTE}
+
+
+def test_a_file_changed_by_another_process_is_read_again(tmp_path: Path) -> None:
+    """A restore, or another instance of the store, writes the same path."""
+    cache = SeriesLibraryCache(tmp_path)
+    cache.save(LOCAL, (_sonarr_series(),))
+    assert set(cache.load_all()) == {LOCAL}
+
+    SeriesLibraryCache(tmp_path).save(REMOTE, (_sonarr_series(sonarr_id=2, tvdb_id=99),))
+
+    assert set(cache.load_all()) == {LOCAL, REMOTE}
+
+
+def test_what_a_caller_does_to_its_copy_stays_with_the_caller(tmp_path: Path) -> None:
+    cache = SeriesLibraryCache(tmp_path)
+    cache.save(LOCAL, (_sonarr_series(),))
+
+    cache.load_all().clear()
+
+    assert set(cache.load_all()) == {LOCAL}

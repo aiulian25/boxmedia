@@ -40,13 +40,14 @@ from app.services.calendar import (
     entries_for_day,
 )
 from app.web.deps import (
+    CALENDAR_REFRESH_KEY,
     MEDIA_TYPES,
     TYPE_MOVIES,
     TYPE_TV,
     current_user,
     format_timestamp,
-    refresh_calendar,
     render,
+    top_up_calendar,
     validated_media_type,
 )
 
@@ -199,15 +200,15 @@ def _look_ahead(
 async def calendar(
     request: Request, week: str = "", type: str = ""  # noqa: A002
 ) -> object:
-    """The page. Renders from the cache, refreshing it first only when it has gone stale."""
+    """The page. Renders from the cache. A stale one is refreshed behind the response, and
+    only an install that has never fetched it waits for the first read."""
     current_user(request)
     media_type = validated_media_type(type)
     today = datetime.now(UTC).date()
     week_start = _resolve_week(week, today)
 
     cache = request.app.state.calendar_cache
-    if cache.is_stale():
-        await refresh_calendar(request)
+    await top_up_calendar(request)
     entries = _kept(cache.load(), media_type)
 
     earliest, latest = _reachable_weeks(today)
@@ -234,6 +235,7 @@ async def calendar(
         # Carried by the chips so switching Movies/TV keeps the week you are looking at.
         week_value=week_start.isoformat(),
         last_fetch=_last_fetch_display(cache),
+        refreshing=request.app.state.background.is_running(CALENDAR_REFRESH_KEY),
         # None until a scheduler is running — under a bare TestClient, or on an install
         # whose lifespan has not started one. The line then states the refresh that
         # actually happens instead of promising a time nothing keeps, which is the weekly

@@ -13,7 +13,7 @@
       <a class="poster-frame{% if not card.tmdb_id %} poster-frame-plain{% endif %}"
          {% if card.tmdb_id %}href="{{ url_base }}/movies/{{ card.tmdb_id }}" data-movie="{{ card.tmdb_id }}"{% endif %}>
         {% if card.poster_local %}
-        <img src="{{ card.poster_local }}" alt="{{ card.title }} poster">
+        <img src="{{ card.poster_local }}" alt="{{ card.title }} poster"{% if card.below_fold %} loading="lazy" decoding="async"{% endif %}>
         {% else %}
         <div class="poster-empty">Poster</div>
         {% endif %}

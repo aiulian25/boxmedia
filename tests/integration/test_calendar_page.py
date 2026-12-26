@@ -20,6 +20,7 @@ from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
+import pytest
 import respx
 
 from app.services.calendar import (
@@ -34,7 +35,8 @@ from app.services.calendar import (
     CalendarEntry,
 )
 from app.web.calendar import NEVER_FETCHED
-from tests.conftest import AppHarness
+from app.web.deps import CALENDAR_REFRESH_KEY
+from tests.conftest import AppHarness, open_once_refreshed
 
 SONARR_URL = "http://127.0.0.1:2"
 SONARR_KEY = "fedcba9876543210fedcba9876543210"
@@ -498,7 +500,7 @@ def test_an_install_with_no_connections_is_told_what_to_do(
 
 
 @respx.mock
-def test_a_stale_cache_is_refreshed_on_open(harness: AppHarness) -> None:
+def test_a_stale_cache_is_refreshed_behind_the_page(harness: AppHarness) -> None:
     harness.activate()
     _sonarr(harness)
     _seed(harness, _episode(title="Yesterday's answer", day=MONDAY))
@@ -515,7 +517,7 @@ def test_a_stale_cache_is_refreshed_on_open(harness: AppHarness) -> None:
         return_value=httpx.Response(200, json={"records": []})
     )
 
-    page = harness.client.get("/calendar").text
+    page = open_once_refreshed(harness, "/calendar")
 
     assert "The Hollow Coast" in page
     assert "Yesterday's answer" not in page
@@ -546,7 +548,7 @@ def test_a_connection_that_does_not_answer_keeps_its_rows_and_says_so(
         return_value=httpx.Response(500, json={})
     )
 
-    page = harness.client.get("/calendar").text
+    page = open_once_refreshed(harness, "/calendar")
 
     assert f"No answer from {RADARR_NAME}" in page
     assert f"No answer from {SONARR_NAME}" not in page
@@ -593,7 +595,7 @@ def test_it_says_when_the_rows_it_kept_were_read(harness: AppHarness) -> None:
     _stale(harness)
     _mock_calendars(radarr_status=500)
 
-    page = harness.client.get("/calendar").text
+    page = open_once_refreshed(harness, "/calendar")
 
     assert "its entries here are from 3/8/2026 09:30" in page  # day first, always
     assert "Paper Comet" in page
@@ -613,7 +615,7 @@ def test_recovery_clears_the_warning(harness: AppHarness) -> None:
     respx.reset()
     _mock_calendars(radarr_status=200)
 
-    assert "No answer from" not in harness.client.get("/calendar").text
+    assert "No answer from" not in open_once_refreshed(harness, "/calendar")
 
 
 def test_a_renamed_connection_is_warned_about_under_its_new_name(harness: AppHarness) -> None:
@@ -657,3 +659,74 @@ def test_the_page_needs_a_session(harness: AppHarness) -> None:
 
     assert response.status_code in (302, 303)
     assert "/login" in response.headers["location"]
+
+
+# --- a stale calendar is shown, and refreshed behind the page ---
+
+
+@respx.mock
+def test_a_stale_calendar_is_shown_without_waiting_on_any_connection(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The page used to wait for every connection's window to be read again."""
+    harness.activate()
+    _sonarr(harness)
+    _seed(harness, _episode(title="Yesterday's answer", day=MONDAY))
+    _stale(harness)
+    provider = respx.get(url__startswith=SONARR_CALENDAR).mock(
+        return_value=httpx.Response(200, json=[])
+    )
+    started: list[str] = []
+    background = harness.client.app.state.background
+    monkeypatch.setattr(background, "start", lambda key, work: started.append(key) or True)
+    monkeypatch.setattr(background, "is_running", lambda key: bool(started))
+
+    first = harness.client.get("/calendar").text
+    harness.client.get("/calendar")
+
+    assert provider.call_count == 0
+    assert "Yesterday&#39;s answer" in first  # what was cached, as the page escapes it
+    assert "· refreshing" in first
+    assert started == [CALENDAR_REFRESH_KEY, CALENDAR_REFRESH_KEY]
+
+
+@respx.mock
+def test_a_calendar_never_fetched_is_still_waited_for(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness.activate()
+    _sonarr(harness)
+    provider = respx.get(url__startswith=SONARR_CALENDAR).mock(
+        return_value=httpx.Response(200, json=[])
+    )
+    respx.get(url__regex=rf"{SONARR_URL}/api/v3/queue").mock(
+        return_value=httpx.Response(200, json={"records": []})
+    )
+    started: list[str] = []
+    monkeypatch.setattr(
+        harness.client.app.state.background, "start",
+        lambda key, work: started.append(key) or True,
+    )
+
+    page = harness.client.get("/calendar").text
+
+    assert provider.call_count == 1
+    assert started == []
+    assert "· refreshing" not in page
+
+
+def test_a_fresh_calendar_starts_nothing(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness.activate()
+    _sonarr(harness)
+    _seed(harness, _episode(day=MONDAY))
+    started: list[str] = []
+    monkeypatch.setattr(
+        harness.client.app.state.background, "start",
+        lambda key, work: started.append(key) or True,
+    )
+
+    harness.client.get("/calendar")
+
+    assert started == []

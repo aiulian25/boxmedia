@@ -49,6 +49,7 @@ from app.services.reports import MovieStatus, Report, RunStatus, imdb_url, wiki_
 from app.services.series import CachedSeries
 from app.web.deps import (
     MEDIA_TYPES,
+    SERIES_REFRESH_KEY,
     TYPE_MOVIES,
     TYPE_TV,
     cache_posters,
@@ -59,9 +60,9 @@ from app.web.deps import (
     load_media_server_snapshot,
     parse_timestamp,
     radarr_locations,
-    refresh_stale_series_libraries,
     render,
     sonarr_url_for,
+    top_up_series_libraries,
     validated_media_type,
 )
 
@@ -82,6 +83,10 @@ BAND_STEP = 10
 # markup for a very large library — most libraries never reach it and never see the link.
 DEFAULT_LIMIT = 100
 PAGE_INCREMENT = 100
+# How many cards load their artwork at once. The first rows are what the page opens on, at
+# any width; the rest are below the fold until scrolled to, and the browser fetches those
+# as they come near.
+EAGER_POSTERS = 12
 LIBRARY_STATUSES = (MovieStatus.IN_LIBRARY, MovieStatus.WANTED)
 
 
@@ -199,6 +204,26 @@ def _apply_locations(
         movie["file_quality"] = downloaded[0]["file_quality"] if len(downloaded) == 1 else None
 
 
+def _apply_live_status(
+    movies: list[dict], libraries: dict[str, dict[int, RadarrMovie]]
+) -> None:
+    """Whether any connection that answered holds each title, and its status if one does.
+
+    What decides which cards exist and what the chips count, for every title, without
+    building the list of where each copy is. That list is `_apply_locations`, and it is
+    made only for the cards a page shows. The two agree by construction: a title is held
+    exactly when its location list would not be empty.
+    """
+    for movie in movies:
+        tmdb = movie["tmdb_id"]
+        copies = [library[tmdb] for library in libraries.values() if tmdb in library]
+        movie["held"] = bool(copies)
+        if not copies:
+            continue  # nothing that answered has it — leave the stored status alone
+        has_file = any(copy.has_file for copy in copies)
+        movie["status"] = MovieStatus.IN_LIBRARY if has_file else MovieStatus.WANTED
+
+
 def _sign_in_notice_view(request: Request) -> dict | None:
     """The one-shot 'last sign-in' notice, read (and cleared) from the session."""
     notice = request.app.state.sessions.pop_notice(request.cookies.get(COOKIE_NAME))
@@ -279,6 +304,9 @@ def _series_views(request: Request) -> list[dict]:
     No live read: this page can carry a thousand cards, and the snapshot is exactly what
     the Discover shelf and the series detail already judge against — so a card here says
     the same thing they do, without a round trip per render.
+
+    Only what decides membership, search, order and the counts. What a card SHOWS is added
+    by `_fill_series_cards`, for the cards on the page.
     """
     apps_by_id = {app.id: app for app in request.app.state.apps.list_apps(KIND_SONARR)}
     libraries = request.app.state.series_cache.load_all()
@@ -304,17 +332,28 @@ def _series_views(request: Request) -> list[dict]:
                 "kind": KIND_SERIES,
                 "title": series.title,
                 "normalized_title": normalize_title(series.title),
-                "year": series.year,
-                "tmdb_id": series.tmdb_id,
-                "tvdb_id": series.tvdb_id,
-                "poster_url": series.poster_url,
-                "connection": app.name,
-                "sonarr_url": sonarr_url_for(app, series),
-                "complete": series.complete,
-                "holding": _holding_line(series),
-                "band_step": _completeness_step(series),
+                "held_series": series,
+                "held_by": app,
             })
     return views
+
+
+def _fill_series_cards(views: list[dict]) -> None:
+    """What a series card shows, for the cards a page actually carries."""
+    for view in views:
+        series: CachedSeries = view.pop("held_series")
+        app: ExternalApp = view.pop("held_by")
+        view.update({
+            "year": series.year,
+            "tmdb_id": series.tmdb_id,
+            "tvdb_id": series.tvdb_id,
+            "poster_url": series.poster_url,
+            "connection": app.name,
+            "sonarr_url": sonarr_url_for(app, series),
+            "complete": series.complete,
+            "holding": _holding_line(series),
+            "band_step": _completeness_step(series),
+        })
 
 
 def _stale_sonarr_views(request: Request) -> list[dict]:
@@ -325,6 +364,8 @@ def _stale_sonarr_views(request: Request) -> list[dict]:
     is only as true as this date.
     """
     cache = request.app.state.series_cache
+    # Being read again right now, behind this page: not the same thing as not answering.
+    refreshing = request.app.state.background.is_running(SERIES_REFRESH_KEY)
     views = []
     for app in request.app.state.apps.list_apps(KIND_SONARR):
         if not cache.is_stale(app.id):
@@ -333,6 +374,7 @@ def _stale_sonarr_views(request: Request) -> list[dict]:
         views.append({
             "name": app.name,
             "since": format_timestamp(datetime.fromtimestamp(read_at, UTC)) if read_at else None,
+            "refreshing": refreshing and read_at is not None,
         })
     return views
 
@@ -379,28 +421,29 @@ async def library(
     movies = _merge_history(reports)
     # Every connection, not just the primary: a title sent to the 4K box belongs on this
     # page as much as one on the main instance. The queues ride along in the same gather,
-    # so live progress costs the slowest single request rather than a second round.
+    # so live progress costs the slowest single request rather than a second round. A
+    # TV-only page shows no film, so it has no progress to draw and asks for no queue.
     libraries, queues, _ = await asyncio.gather(
         load_all_radarr_libraries(request),
-        load_all_radarr_queues(request),
-        # Top up whichever Sonarr snapshots have aged out, in the same gather, so the TV
-        # half costs nothing the film half was not already waiting for.
-        refresh_stale_series_libraries(request),
+        load_all_radarr_queues(request) if media_type != TYPE_TV else _no_queues(),
+        # Stale Sonarr snapshots are refreshed behind the page; only one that has never
+        # been read is waited for, in the same gather as the film half.
+        top_up_series_libraries(request),
     )
     apps_by_id = {app.id: app for app in request.app.state.apps.list_apps()}
     answered = {app_id: lib for app_id, lib in libraries.items() if lib is not None}
     # Everything else Radarr holds, appended after the charted titles. Built from the
     # snapshot already fetched above, so this costs no extra request.
     movies = movies + _library_only_views(movies, answered)
-    # One read of the history for the whole grid, so "3 wks tracked" can never disagree
-    # with the trend line on the weekly view.
-    _apply_tracking(movies, request.app.state.reports.histories(reports))
-    _apply_locations(movies, answered, apps_by_id, queues)
+    # Which titles are held, and their status: all that membership and the counts need.
+    # Where each copy is, the trend figures and the badges are built further down, for the
+    # cards this page shows and no others.
+    _apply_live_status(movies, answered)
     if answered and len(answered) == len(libraries):
         # Only authoritative once EVERY box answered: a title none of them has was deleted
         # in Radarr and should drop off. With one silent, a title living only on that box
         # would otherwise vanish from the page it belongs on.
-        movies = [movie for movie in movies if movie["locations"]]
+        movies = [movie for movie in movies if movie["held"]]
 
     # Library view: only titles that are actually in Radarr (stored-status fallback
     # when Radarr is unreachable and the live snapshot above was skipped).
@@ -408,19 +451,6 @@ async def library(
     for movie in movies:
         movie["kind"] = KIND_MOVIE
     series = _series_views(request)
-
-    # A WANTED title Plex already holds is worth a chip here: you are waiting on a
-    # download of something your media server can already play. In-library titles get
-    # nothing — Radarr holding the file is the stronger, more specific statement.
-    server_snapshot = await load_media_server_snapshot(request)
-    if server_snapshot is not None:
-        for movie in movies:
-            if movie["status"] != MovieStatus.WANTED:
-                continue
-            movie["server_state"] = server_snapshot.holds(
-                movie["tmdb_id"], None, movie["title"], movie.get("year")
-            )
-    _mark_series_on_server(series, server_snapshot)
 
     # Matched on the normalized title, the same folding of punctuation, diacritics,
     # numerals and articles the weekly search and the pipeline's own matcher use — so
@@ -439,14 +469,32 @@ async def library(
     total = len(cards)
     limit = max(PAGE_INCREMENT, limit)
     page = cards[:limit]
+    for position, card in enumerate(page):
+        card["below_fold"] = position >= EAGER_POSTERS
+    page_movies = [card for card in page if card["kind"] == KIND_MOVIE]
+    page_series = [card for card in page if card["kind"] == KIND_SERIES]
+    if page_movies:
+        # One read of the history for the whole grid, so "3 wks tracked" can never disagree
+        # with the trend line on the weekly view.
+        _apply_tracking(page_movies, request.app.state.reports.histories(reports))
+        _apply_locations(page_movies, answered, apps_by_id, queues)
+    _fill_series_cards(page_series)
+    # A WANTED title Plex already holds is worth a chip here: you are waiting on a
+    # download of something your media server can already play. In-library titles get
+    # nothing — Radarr holding the file is the stronger, more specific statement.
+    server_snapshot = await load_media_server_snapshot(request)
+    if server_snapshot is not None:
+        for movie in page_movies:
+            if movie["status"] != MovieStatus.WANTED:
+                continue
+            movie["server_state"] = server_snapshot.holds(
+                movie["tmdb_id"], None, movie["title"], movie.get("year")
+            )
+    _mark_series_on_server(page_series, server_snapshot)
     # Two passes at two widths — a series poster is a different shape of image and the
     # cache keys on the sized URL. Concurrent within each, as every other page does it.
-    await cache_posters(request, [card for card in page if card["kind"] == KIND_MOVIE])
-    await cache_posters(
-        request,
-        [card for card in page if card["kind"] == KIND_SERIES],
-        width=SERIES_POSTER_WIDTH,
-    )
+    await cache_posters(request, page_movies)
+    await cache_posters(request, page_series, width=SERIES_POSTER_WIDTH)
 
     return render(
         request,
@@ -478,6 +526,11 @@ async def library(
         has_any_series=bool(series),
         sign_in_notice=sign_in_notice,
     )
+
+
+async def _no_queues() -> dict[str, dict[int, float] | None]:
+    """The queues of a page with no film on it: none asked for, none claimed."""
+    return {}
 
 
 def _chosen(movies: list[dict], series: list[dict], media_type: str) -> list[dict]:

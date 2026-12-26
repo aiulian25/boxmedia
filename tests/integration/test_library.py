@@ -7,11 +7,13 @@ ruling 4's regression contract, the golden diff in `test_spine.py` being the oth
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from datetime import UTC, datetime
 
 import httpx
+import pytest
 import respx
 
 from app.services.apps import KIND_SONARR, ExternalApp
@@ -29,9 +31,11 @@ from app.services.reports import (
 )
 from app.services.series import SERIES_CACHE_FILENAME
 from app.services.sonarr import SonarrSeries
-from app.web.deps import radarr_url_for
-from app.web.library import DEFAULT_LIMIT, PAGE_INCREMENT
-from tests.conftest import AppHarness, fetch_queued_posters
+from app.web import deps as library_deps
+from app.web import library as library_routes
+from app.web.deps import SERIES_REFRESH_KEY, radarr_url_for
+from app.web.library import DEFAULT_LIMIT, EAGER_POSTERS, PAGE_INCREMENT
+from tests.conftest import AppHarness, fetch_queued_posters, open_once_refreshed
 from tests.integration.conftest import QUEUE_ROUTE, queue_records
 
 RADARR_URL = "http://radarr.local:7878"
@@ -365,7 +369,7 @@ def _mock_poster() -> None:
     """Radarr carries artwork on every library entry, so the grid now fetches one for
     library-only titles as well. Mocked wherever such a title is rendered."""
     respx.get(LIBRARY_POSTER_URL).mock(
-        return_value=httpx.Response(200, content=b"jpeg-bytes")
+        return_value=httpx.Response(200, content=b"\xff\xd8\xff jpeg")
     )
 
 
@@ -934,9 +938,9 @@ def test_progress_reads_the_queue_inside_the_libraries_gather(harness: AppHarnes
     gather = source.split("await asyncio.gather(")[1].split("\n    )")[0]
     assert "load_all_radarr_libraries(request)" in gather
     assert "load_all_radarr_queues(request)" in gather
-    # And the TV half rides along in the same one, so the merged page costs the film
-    # page's slowest single request rather than that plus a Sonarr round.
-    assert "refresh_stale_series_libraries(request)" in gather
+    # And the TV half rides along in the same one: it waits only for a Sonarr that has
+    # never been read, and that wait overlaps the film half's.
+    assert "top_up_series_libraries(request)" in gather
 
 
 # --- sums never add two currencies together (M2) ---
@@ -1210,7 +1214,7 @@ def test_a_silent_sonarr_keeps_its_cards_and_says_how_old_they_are(harness: AppH
     _age_series_snapshot(harness, app_id, datetime(2026, 8, 3, 9, 30, tzinfo=UTC).timestamp())
     respx.get(f"{SONARR_URL}/api/v3/series").mock(return_value=httpx.Response(500, json={}))
 
-    page = harness.client.get("/library").text
+    page = open_once_refreshed(harness, "/library")
 
     assert "No answer from Upstairs — its series here are as of 3/8/2026 09:30" in page
 
@@ -1231,3 +1235,297 @@ def test_a_sonarr_never_read_is_not_an_empty_one(harness: AppHarness) -> None:
     respx.get(f"{SONARR_URL}/api/v3/series").mock(return_value=httpx.Response(500, json={}))
 
     assert "nothing from it has been read yet" in harness.client.get("/library").text
+
+
+# --- only the cards on the page are built ---
+
+
+def _count_location_builds(monkeypatch: pytest.MonkeyPatch) -> list[int | None]:
+    """Every film whose list of copies was built, by TMDB id."""
+    built: list[int | None] = []
+    real = library_routes.radarr_locations
+
+    def counted(tmdb, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        built.append(tmdb)
+        return real(tmdb, *args, **kwargs)
+
+    monkeypatch.setattr(library_routes, "radarr_locations", counted)
+    return built
+
+
+def _a_big_library(harness: AppHarness, *, films: int, shows: int) -> dict[str, respx.Route]:
+    harness.activate()
+    harness.client.app.state.apps.add(name="Radarr", url=RADARR_URL, api_key=RADARR_KEY)
+    sonarr = harness.client.app.state.apps.add(
+        name="Attic Sonarr", url=SONARR_URL, api_key=RADARR_KEY, kind=KIND_SONARR
+    )
+    harness.client.app.state.series_cache.save(sonarr.id, tuple(
+        _series(sonarr_id=number, tvdb_id=5000 + number, title=f"Show {number:03d}")
+        for number in range(1, shows + 1)
+    ))
+    _mock_poster()
+    return {
+        "library": respx.get(f"{API}/movie").mock(return_value=httpx.Response(200, json=[
+            _library_entry(number, f"Film {number:03d}", has_file=number % 2 == 0)
+            for number in range(1, films + 1)
+        ])),
+        "queue": respx.get(f"{API}/queue").mock(
+            return_value=httpx.Response(200, json={"records": []})
+        ),
+    }
+
+
+def _chip_counts(page: str) -> list[str]:
+    return re.findall(r'class="chip-count">\s*(\d+)', page)
+
+
+@respx.mock
+def test_a_tv_only_page_builds_no_film_card_and_asks_for_no_queue(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The page listed where each of the library's films sat, and asked Radarr for its
+    download queue, to show a page with no film on it."""
+    routes = _a_big_library(harness, films=150, shows=120)
+    built = _count_location_builds(monkeypatch)
+
+    page = harness.client.get("/library", params={"type": "tv"}).text
+
+    assert built == []
+    assert routes["queue"].call_count == 0
+    assert "Show 001" in page and "Film 001" not in page
+
+
+@respx.mock
+def test_a_film_card_is_built_only_when_it_is_on_the_page(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """150 films, 100 to a page: 150 lists of copies used to be built for it."""
+    _a_big_library(harness, films=150, shows=0)
+    built = _count_location_builds(monkeypatch)
+
+    first = harness.client.get("/library", params={"type": "movies"}).text
+    built_for_first = len(built)
+    harness.client.get("/library", params={"type": "movies", "limit": 200})
+
+    assert built_for_first == DEFAULT_LIMIT
+    assert len(built) == DEFAULT_LIMIT + 150
+    assert first.count('class="poster-title"') == DEFAULT_LIMIT
+
+
+@respx.mock
+def test_a_search_that_matches_nothing_builds_nothing(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _a_big_library(harness, films=150, shows=120)
+    built = _count_location_builds(monkeypatch)
+
+    page = harness.client.get("/library", params={"q": "zzzz no such title"}).text
+
+    assert built == []
+    assert 'class="poster-title"' not in page
+
+
+@respx.mock
+def test_the_counts_are_the_same_whichever_chip_is_open(harness: AppHarness) -> None:
+    """The chips count the whole library, not the page that happens to be built."""
+    _a_big_library(harness, films=150, shows=120)
+
+    pages = {
+        chip: harness.client.get("/library", params={"type": chip} if chip else {}).text
+        for chip in ("", "movies", "tv")
+    }
+    narrowed = {
+        chip: harness.client.get("/library", params={"type": chip, "q": "0 1"}).text
+        for chip in ("movies", "tv")
+    }
+
+    for page in pages.values():
+        assert _chip_counts(page) == ["270", "150", "120"]
+    assert pages["movies"].count('class="poster-title"') == DEFAULT_LIMIT
+    assert pages["tv"].count('class="poster-title"') == DEFAULT_LIMIT
+    assert narrowed["movies"].count('class="poster-title"') == narrowed["tv"].count(
+        'class="poster-title"'
+    )
+
+
+@pytest.mark.parametrize(("films", "shown", "more"), [
+    (DEFAULT_LIMIT, DEFAULT_LIMIT, False),
+    (DEFAULT_LIMIT + 1, DEFAULT_LIMIT, True),
+])
+@respx.mock
+def test_the_page_boundary_is_where_it_was(
+    harness: AppHarness, films: int, shown: int, more: bool
+) -> None:
+    _a_big_library(harness, films=films, shows=0)
+
+    page = harness.client.get("/library", params={"type": "movies"}).text
+
+    assert page.count('class="poster-title"') == shown
+    assert (f"Show {PAGE_INCREMENT} More" in page) is more
+
+
+@respx.mock
+def test_the_order_of_a_page_is_unchanged(harness: AppHarness) -> None:
+    """By title on the combined view, with films and shows interleaved."""
+    _a_big_library(harness, films=30, shows=30)
+
+    page = harness.client.get("/library").text
+
+    titles = re.findall(r'class="poster-title">([^<]+)<', page)
+    assert len(titles) == 60
+    assert titles == sorted(titles, key=str.casefold)
+    assert {title.split()[0] for title in titles} == {"Film", "Show"}
+
+
+@respx.mock
+def test_a_warm_library_page_decodes_the_sonarr_cache_at_most_once(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It was decoded once to list the connections, again for each one's library, and again
+    for each freshness check and each stale notice."""
+    _a_big_library(harness, films=10, shows=120)
+    cache = harness.client.app.state.series_cache
+    decodes: list[int] = []
+    real = cache._load_document
+    monkeypatch.setattr(cache, "_load_document", lambda: decodes.append(1) or real())
+
+    harness.client.get("/library")
+    harness.client.get("/library", params={"type": "tv"})
+
+    assert len(decodes) <= 1
+
+
+# --- a stale snapshot is shown, and refreshed behind the page ---
+
+
+def _record_background_starts(harness: AppHarness, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Which refreshes a page started, without letting them run."""
+    started: list[str] = []
+    monkeypatch.setattr(
+        harness.client.app.state.background, "start",
+        lambda key, work: started.append(key) or True,
+    )
+    return started
+
+
+@respx.mock
+def test_a_stale_sonarr_snapshot_is_shown_without_asking_sonarr(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The page used to wait for every stale Sonarr to be read again before rendering,
+    though it already held that connection's series. One slow server held up all of it."""
+    harness.activate()
+    app_id = _sonarr_app(harness)
+    harness.client.app.state.series_cache.save(
+        app_id, (_series(sonarr_id=1, tvdb_id=71, title="Harbour Watch"),)
+    )
+    _age_series_snapshot(harness, app_id, datetime(2026, 8, 3, 9, 30, tzinfo=UTC).timestamp())
+    sonarr = respx.get(f"{SONARR_URL}/api/v3/series").mock(
+        return_value=httpx.Response(200, json=[])
+    )
+    started = _record_background_starts(harness, monkeypatch)
+
+    first = harness.client.get("/library").text
+    second = harness.client.get("/library").text
+
+    assert sonarr.call_count == 0  # neither view waited on it
+    assert "Harbour Watch" in first and "Harbour Watch" in second
+    assert started == [SERIES_REFRESH_KEY, SERIES_REFRESH_KEY]  # asked for; one runs at a time
+
+
+@respx.mock
+def test_a_refresh_under_way_is_not_reported_as_no_answer(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness.activate()
+    app_id = _sonarr_app(harness)
+    harness.client.app.state.series_cache.save(app_id, ())
+    _age_series_snapshot(harness, app_id, datetime(2026, 8, 3, 9, 30, tzinfo=UTC).timestamp())
+    background = harness.client.app.state.background
+    monkeypatch.setattr(background, "start", lambda key, work: True)
+    monkeypatch.setattr(background, "is_running", lambda key: key == SERIES_REFRESH_KEY)
+
+    page = harness.client.get("/library").text
+
+    assert "Upstairs: updated 3/8/2026 09:30 · refreshing" in page
+    assert "No answer from" not in page
+
+
+@respx.mock
+def test_a_sonarr_that_has_never_been_read_is_still_waited_for(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """There is nothing of it to show, so the first view asks, bounded by the usual timeout."""
+    harness.activate()
+    _sonarr_app(harness)
+    sonarr = respx.get(f"{SONARR_URL}/api/v3/series").mock(
+        return_value=httpx.Response(200, json=[])
+    )
+    started = _record_background_starts(harness, monkeypatch)
+
+    harness.client.get("/library")
+
+    assert sonarr.call_count == 1
+    assert SERIES_REFRESH_KEY not in started
+
+
+@respx.mock
+def test_a_sonarr_in_backoff_starts_no_refresh(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It just failed. Starting a refresh that would skip it on every view is noise."""
+    harness.activate()
+    app_id = _sonarr_app(harness)
+    harness.client.app.state.series_cache.save(app_id, ())
+    _age_series_snapshot(harness, app_id, datetime(2026, 8, 3, 9, 30, tzinfo=UTC).timestamp())
+    harness.client.app.state.radarr_backoff.note_failure(app_id)
+    started = _record_background_starts(harness, monkeypatch)
+
+    page = harness.client.get("/library").text
+
+    assert started == []
+    assert "No answer from Upstairs" in page
+
+
+@respx.mock
+def test_a_connection_removed_during_a_refresh_does_not_come_back(harness: AppHarness) -> None:
+    """The refresh behind the page saves what it read. A Sonarr removed while it was reading
+    would be saved back, and go on decorating cards for a server no longer configured."""
+    harness.activate()
+    app_id = _sonarr_app(harness)
+    state = harness.client.app.state
+    state.series_cache.save(app_id, (_series(sonarr_id=1, tvdb_id=71, title="Harbour Watch"),))
+    _age_series_snapshot(harness, app_id, datetime(2026, 8, 3, 9, 30, tzinfo=UTC).timestamp())
+
+    def removed_while_answering(request: httpx.Request) -> httpx.Response:
+        state.apps.remove(app_id)
+        return httpx.Response(200, json=[{
+            "id": 1, "tvdbId": 71, "title": "Harbour Watch", "year": 2024,
+            "monitored": True, "status": "continuing",
+            "statistics": {"episodeCount": 10, "episodeFileCount": 10},
+        }])
+
+    respx.get(f"{SONARR_URL}/api/v3/series").mock(side_effect=removed_while_answering)
+
+    asyncio.run(library_deps._refresh_series_behind_the_page(harness.client.app))
+
+    assert state.series_cache.load_all() == {}
+
+
+# --- artwork below the first rows waits until it is scrolled to ---
+
+
+@respx.mock
+def test_cards_below_the_first_rows_load_their_artwork_lazily(harness: AppHarness) -> None:
+    """A hundred cached posters used to start loading at once, most of them out of sight."""
+    _a_big_library(harness, films=40, shows=0)
+    harness.client.get("/library")
+    fetch_queued_posters(harness)
+
+    page = harness.client.get("/library", params={"type": "movies"}).text
+
+    images = re.findall(r'<img src="/posters/[^"]+" alt="[^"]*"([^>]*)>', page)
+    assert len(images) == 40
+    eager, lazy = images[:EAGER_POSTERS], images[EAGER_POSTERS:]
+    assert all("loading" not in attributes for attributes in eager)
+    assert all('loading="lazy"' in attributes for attributes in lazy)

@@ -12,7 +12,10 @@
 {% if unreachable %}
 <p class="banner-warn" role="alert">Couldn’t reach {{ unreachable | join(', ') }} — showing the last known library status.</p>
 {% endif %}
-{% for source in stale_sonarr %}
+{% for source in stale_sonarr if source.refreshing %}
+<p class="subtle" role="status">{{ source.name }}: updated {{ source.since }} · refreshing</p>
+{% endfor %}
+{% for source in stale_sonarr if not source.refreshing %}
 <p class="banner-warn" role="status">No answer from {{ source.name }} — {% if source.since %}its series here are as of {{ source.since }}{% else %}nothing from it has been read yet, so series it holds are not shown{% endif %}.</p>
 {% endfor %}
 

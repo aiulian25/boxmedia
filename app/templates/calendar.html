@@ -7,7 +7,7 @@
      the same reason: a line that only ever shows a confident next time is how a schedule
      that had never fired stayed invisible. Wraps as a paragraph, so a longer date format
      or a translated label takes a second line instead of overflowing. #}
-  <p class="subtle">Episodes from Sonarr and releases from Radarr, on one week. Last fetch: {{ last_fetch }} · {% if next_fetch %}Next automatic fetch: {{ next_fetch }}{% else %}Refreshed when you open this page and it is more than fifteen minutes old{% endif %}</p>
+  <p class="subtle">Episodes from Sonarr and releases from Radarr, on one week. Last fetch: {{ last_fetch }}{% if refreshing %} · refreshing{% endif %} · {% if next_fetch %}Next automatic fetch: {{ next_fetch }}{% else %}Refreshed when you open this page and it is more than fifteen minutes old{% endif %}</p>
 </section>
 
 {# Real links, not a script filter: the chips and the week nav are navigation, so they
