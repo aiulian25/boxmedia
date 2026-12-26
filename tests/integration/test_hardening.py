@@ -566,7 +566,11 @@ def test_the_dependency_list_is_the_one_that_was_audited() -> None:
 
     assert packages == (
         "fastapi==0.141.1",
-        "uvicorn[standard]==0.34.0",
+        # Was `uvicorn[standard]`. These three install nothing that was not installed before:
+        # the extra's other two packages, watchfiles and websockets, are gone.
+        "uvicorn==0.34.0",
+        "uvloop==0.22.1",
+        "httptools==0.8.0",
         "jinja2==3.1.6",
         "python-multipart==0.0.32",
         "httpx==0.28.1",

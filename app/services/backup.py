@@ -598,7 +598,7 @@ class BackupService:
 
         One pass, because the stream cannot go back: a member refused here leaves earlier ones
         in staging, which is discarded on the way out. Extracted by hand, which avoids relying
-        on tarfile's `filter` argument, absent on older 3.11 patch releases (distroless runtime).
+        on tarfile's `filter` argument, which older Python patch releases lack.
         """
         budget = _ExpansionBudget()
         members: list[tarfile.TarInfo] = []

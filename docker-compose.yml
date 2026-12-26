@@ -30,7 +30,7 @@ services:
     image: *image
     container_name: boxmedia-init
     user: "0:0"
-    entrypoint: ["/usr/bin/python3.11", "-m", "app.core.provision"]
+    entrypoint: ["/usr/bin/python3", "-m", "app.core.provision"]
     # The same .env, so it prepares whatever BM_DATA_DIR and BM_ENCRYPTION_KEY_FILE
     # actually name — a rotated key has a different filename.
     env_file: .env
@@ -75,6 +75,9 @@ services:
       #
       # A proxy on a Docker network outside 172.16.0.0/12 (Docker moves to 192.168.x once
       # those run out): set BM_FORWARDED_ALLOW_IPS to its address or network.
+      #
+      # Sharing a Docker network with other containers: set it to the proxy's own address.
+      # Anything inside a trusted range can write the header, another container included.
       FORWARDED_ALLOW_IPS: ${BM_FORWARDED_ALLOW_IPS:-127.0.0.1,172.16.0.0/12}
     ports:
       - "127.0.0.1:${BM_HOST_PORT:-58546}:8686"
@@ -100,4 +103,9 @@ services:
         limits:
           cpus: "1.0"
           memory: 256M
+          # A ceiling on processes and threads, so nothing running in here can fork without
+          # end and take the host with it. The app idles at 6 and peaked at 22 under a
+          # sign-in burst; its thread pool stops at 40. Here and not as `pids_limit`:
+          # compose refuses that key beside a `limits` block.
+          pids: 256
     restart: unless-stopped

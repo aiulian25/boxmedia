@@ -129,19 +129,19 @@ half is unaffected either way.
 
 You need Docker with Compose and a reachable Radarr instance. A media server —
 **Plex or Jellyfin** — is optional and read-only; connect one and the cards tell
-you when a title is already on it. The image is published for **amd64 and
-arm64** — see [Supported platforms](#supported-platforms).
+you when a title is already on it. The image is published for **64-bit x86
+(amd64) only** — see [Supported platforms](#supported-platforms).
 
 ### Image
 
 | | |
 |---|---|
 | Image | `ghcr.io/aiulian25/boxmedia` |
-| On disk after pull | **165 MB** |
-| Transferred over the network (compressed layers) | **37 MB** |
-| Base | `gcr.io/distroless/python3-debian12:nonroot` |
+| On disk after pull | **177 MB** |
+| Transferred over the network (compressed layers) | about **40 MB** |
+| Base | `gcr.io/distroless/python3-debian13:nonroot` (Python 3.13) |
 
-The bulk is the Python runtime and dependencies (56 MB of site‑packages, plus the
+The bulk is the Python runtime and dependencies (58 MB of site‑packages, plus the
 interpreter); the application itself is 1.1 MB and the stylesheet 35 KB.
 
 ### Runtime
@@ -161,8 +161,11 @@ Memory is dominated by the Python interpreter and imports, not by the workload:
 building a backup archive in memory did not move the peak at all. The spread
 above is a fresh install versus one holding twenty weeks and a warm poster cache.
 
-Network use is negligible and mostly LAN. Per week: four chart pages on the
-default cadence (the fetch that finds nothing new writes nothing), a poster or
+Network use is negligible and mostly LAN. Per week: four chart checks on the
+default cadence. A check is not one request: it reads Box Office Mojo's week index
+and then the newest chart, so two requests when that chart is whole, plus one for
+each week it has to step back over (three at most). A check that finds nothing new
+writes nothing. Beyond that: a poster or
 headshot on first sight of a title, and a Radarr library read at most once a
 minute while you browse. A connected media server is read at most once every 15
 minutes, and only while someone is looking at a page.
@@ -214,12 +217,10 @@ on a box already running Radarr and a media server rather than needing its own.
 | Platform | Covers |
 |---|---|
 | `linux/amd64` | PCs, mini‑PCs, servers, most NAS units (Synology/QNAP x86) |
-| `linux/arm64` | Raspberry Pi 4/5, Apple‑silicon Docker hosts, ARM NAS units |
 
-One image name serves both: the multi‑arch manifest hands Docker the right one
-for your machine, so the pull command is identical everywhere. Needs Docker
-Engine 20.10+ (any currently supported version) with Compose v2. 32‑bit ARM
-(`armv7`, older Pis) is not published.
+That is the only platform published: releases after 1.6.1 have no image for any
+other processor type, so the newest image such a machine can pull is 1.6.1.
+Needs Docker Engine 20.10+ (any currently supported version) with Compose v2.
 
 ## Quick start (Docker Compose)
 
@@ -230,7 +231,7 @@ into an empty folder, then:
 # 1. Create your .env from the template and set BM_SESSION_SECRET.
 cp .env.example .env
 #    Generate a session secret:
-docker run --rm --entrypoint /usr/bin/python3.11 ghcr.io/aiulian25/boxmedia:1.6.1 \
+docker run --rm --entrypoint /usr/bin/python3 ghcr.io/aiulian25/boxmedia:1.6.1 \
   -c "import secrets; print(secrets.token_urlsafe(48))"
 #    Paste it into BM_SESSION_SECRET in .env.
 
@@ -263,6 +264,11 @@ audit log record real client addresses instead of the proxy's. Set it to your pr
 address only if the proxy sits on a Docker network outside that range, or if you change
 the bind to `0.0.0.0`. Never set it to `*`: uvicorn then believes the leftmost address in
 the header, which the client writes itself — a fresh rate-limit bucket per guess.
+
+If BoxMedia shares a Docker network with other containers (a common proxy network, say),
+set `BM_FORWARDED_ALLOW_IPS` to the proxy's own address instead of a whole range. Every
+container inside a trusted range can write `X-Forwarded-For`, so one that is compromised
+could give itself a fresh lockout bucket per guess and a false address in the audit log.
 
 ## First run
 
@@ -373,10 +379,10 @@ rotated files.
 docker compose down
 
 # 2. Generate a new key next to the old one, then rotate the stored connections.
-docker run --rm -v "$PWD/secrets:/secrets" --entrypoint /usr/bin/python3.11 \
+docker run --rm -v "$PWD/secrets:/secrets" --entrypoint /usr/bin/python3 \
   ghcr.io/aiulian25/boxmedia:1.6.1 -m app.core.crypto genkey /secrets/boxmedia-new.key
 docker run --rm -v "$PWD/secrets:/secrets" -v "$PWD/data:/data" \
-  --entrypoint /usr/bin/python3.11 ghcr.io/aiulian25/boxmedia:1.6.1 \
+  --entrypoint /usr/bin/python3 ghcr.io/aiulian25/boxmedia:1.6.1 \
   -m app.core.crypto rotate /secrets/boxmedia.key /secrets/boxmedia-new.key /data
 
 # 3. Point BM_ENCRYPTION_KEY_FILE (or the compose mount) at the new key, then start.

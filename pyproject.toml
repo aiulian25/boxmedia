@@ -9,9 +9,14 @@ description = "Automated weekly box-office-to-Radarr media library integration"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
+# uvicorn without its `standard` extra, which also brings watchfiles (the dev auto-reload) and
+# websockets, which answered upgrade requests from anyone for an app with no WebSocket route.
+# uvloop and httptools are the parts of that extra the server really runs on.
 dependencies = [
     "fastapi==0.141.1",
-    "uvicorn[standard]==0.34.0",
+    "uvicorn==0.34.0",
+    "uvloop==0.22.1",
+    "httptools==0.8.0",
     "jinja2==3.1.6",
     "python-multipart==0.0.32",
     "httpx==0.28.1",

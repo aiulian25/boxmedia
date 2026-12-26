@@ -37,7 +37,7 @@ services:
     image: *image
     container_name: boxmedia-dev-init
     user: "0:0"
-    entrypoint: ["/usr/bin/python3.11", "-m", "app.core.provision"]
+    entrypoint: ["/usr/bin/python3", "-m", "app.core.provision"]
     # The same .env.dev, so it prepares whatever BM_DATA_DIR and BM_ENCRYPTION_KEY_FILE
     # actually name — a rotated key has a different filename. Required on purpose: a missing
     # file stops `up` here rather than starting an install nobody configured.
@@ -106,4 +106,9 @@ services:
         limits:
           cpus: "1.0"
           memory: 256M
+          # A ceiling on processes and threads, so nothing running in here can fork without
+          # end and take the host with it. The app idles at 6 and peaked at 22 under a
+          # sign-in burst; its thread pool stops at 40. Here and not as `pids_limit`:
+          # compose refuses that key beside a `limits` block.
+          pids: 256
     restart: unless-stopped
