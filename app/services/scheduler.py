@@ -23,6 +23,7 @@ from app.services.backfill import BackfillRunner
 from app.services.backup import DEFAULT_KEEP, BackupError, BackupService
 from app.services.filters import SCHEDULE_MODE_CADENCE
 from app.services.ingestion_state import (
+    FAILURE_TRANSIENT,
     OUTCOME_CHANGED,
     OUTCOME_FAILED,
     OUTCOME_UNCHANGED,
@@ -31,7 +32,7 @@ from app.services.ingestion_state import (
     retry_is_due,
 )
 from app.services.maintenance import MaintenanceGate
-from app.services.pipeline import Pipeline
+from app.services.pipeline import Pipeline, RunOutcome, awaiting_retry
 from app.services.radarr import RadarrError
 from app.services.refresh import ServerRefresher
 from app.services.reports import MAX_BACKFILL_WEEKS, Report, ReportsStore, RunStatus, RunTrigger
@@ -108,17 +109,12 @@ def _skipped_during_maintenance(
     return run
 
 
-def _outcome_of(report: Report, started: datetime) -> str:
-    """What a finished run came to. A run that recorded anything stamps itself after it
-    started; one that found the chart unchanged hands back the stored report, older stamp
-    and all, and leaves its bytes alone."""
-    if report.status != RunStatus.OK:
+def _outcome_of(outcome: RunOutcome) -> str:
+    """What a finished run came to, in the ingestion record's words. The run says whether it
+    wrote anything; this used to be worked out from the report's timestamp."""
+    if outcome.report.status != RunStatus.OK:
         return OUTCOME_FAILED
-    try:
-        recorded_now = datetime.fromisoformat(report.run_at) >= started
-    except (ValueError, TypeError):
-        return OUTCOME_UNCHANGED  # a hand-edited stamp on a stored report, so not this run's
-    return OUTCOME_CHANGED if recorded_now else OUTCOME_UNCHANGED
+    return OUTCOME_CHANGED if outcome.changed else OUTCOME_UNCHANGED
 
 
 class BoxMediaScheduler:
@@ -358,18 +354,19 @@ class BoxMediaScheduler:
         if self._ingestion is not None:
             self._ingestion.record_attempt(started)
         try:
-            report = await self._pipeline.run(trigger=RunTrigger.SCHEDULED)
+            outcome = await self._pipeline.run_with_outcome(trigger=RunTrigger.SCHEDULED)
         except Exception:
             self._record_outcome(OUTCOME_FAILED)
             raise
-        self._record_outcome(_outcome_of(report, started))
-        self._fill_missing_weeks(report)
+        self._record_outcome(_outcome_of(outcome))
+        self._fill_missing_weeks(outcome)
+        await self._retry_failed_titles(outcome)
 
     def _record_outcome(self, outcome: str) -> None:
         if self._ingestion is not None:
             self._ingestion.record_outcome(outcome, datetime.now(UTC))
 
-    def _fill_missing_weeks(self, report: Report) -> None:
+    def _fill_missing_weeks(self, outcome: RunOutcome) -> None:
         """Fetch every week the history skipped — the half of the schedule nobody sees.
 
         A scheduled run only ever asks Mojo for its current chart, so a week that came
@@ -387,14 +384,60 @@ class BoxMediaScheduler:
         """
         if self._backfill is None or self._reports is None:
             return
-        if report.status != RunStatus.OK:
+        if outcome.report.status != RunStatus.OK:
             return
-        weeks = sorted({*self._reports.missing_weeks(), *self._weeks_due_a_retry()})
+        history = self._history_after(outcome)
+        weeks = sorted(
+            {*self._reports.missing_weeks(history), *self._weeks_due_a_retry(history)}
+        )
         if weeks:
             # Single-flight, polite and capped per start; a run already going says no.
             self._backfill.start(weeks[:MAX_BACKFILL_WEEKS])
 
-    def _weeks_due_a_retry(self) -> list[str]:
+    async def _retry_failed_titles(self, outcome: RunOutcome) -> None:
+        """Ask Radarr again about titles whose lookup failed on a stored chart.
+
+        A chart with one such row is saved, and every later check then finds it unchanged
+        and asks Radarr nothing, so the row stayed failed for good. Only after a check that
+        succeeded, for the reason the gap filler waits for one, and only for reports whose
+        backoff has passed. The report this very check wrote is left for the next one: its
+        lookup failed seconds ago.
+        """
+        if self._ingestion is None or self._reports is None:
+            return
+        if outcome.report.status != RunStatus.OK:
+            return
+        history = self._history_after(outcome)
+        waiting = [report for report in history if awaiting_retry(report)]
+        retries = self._ingestion.row_retries()
+        now = datetime.now(UTC)
+        just_written = outcome.report.id if outcome.changed else None
+        due = [
+            report.id
+            for report in waiting
+            if report.id != just_written
+            and retry_is_due(retries.get(report.id), FAILURE_TRANSIENT, now)
+        ]
+        if not due and not retries:
+            return
+        repaired = await self._pipeline.repair_rows(due) if due else {}
+        self._ingestion.record_row_retries(
+            {report_id: repair.still_failing > 0 for report_id, repair in repaired.items()},
+            retained={report.id for report in waiting},
+            now=now,
+        )
+
+    def _history_after(self, outcome: RunOutcome) -> list[Report]:
+        """The stored history, read once for both questions asked of it here. The run's own
+        view is used while nothing has changed since: the run, the missing-week check and
+        the retry check each used to read every report again."""
+        unchanged_since_the_run = (
+            outcome.history is not None
+            and outcome.history_version == self._reports.version()
+        )
+        return outcome.history if unchanged_since_the_run else self._reports.list_reports()
+
+    def _weeks_due_a_retry(self, history: list[Report]) -> list[str]:
         """Failed weeks whose backoff has passed and whose attempts are not spent.
 
         This is why a passing outage does not leave a permanent hole: it runs after a healthy
@@ -406,7 +449,7 @@ class BoxMediaScheduler:
         now = datetime.now(UTC)
         return [
             week
-            for week, report in self._reports.failed_weeks().items()
+            for week, report in self._reports.failed_weeks(history).items()
             if retry_is_due(retries.get(week), failure_class_of(report), now)
         ]
 
@@ -489,8 +532,8 @@ class BoxMediaScheduler:
             self._audit.record(AuditAction.REFRESH_FAILED, job=job_id, error=str(exc))
         print(f"scheduled {job_id} failed: {exc}", flush=True)
 
-    async def run_now(self, *, admission_timeout: float | None = None) -> Report:
-        return await self._pipeline.run(
+    async def run_now(self, *, admission_timeout: float | None = None) -> RunOutcome:
+        return await self._pipeline.run_with_outcome(
             trigger=RunTrigger.MANUAL, admission_timeout=admission_timeout
         )
 

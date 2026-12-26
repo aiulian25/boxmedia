@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from app.core.audit import AuditLog
 from app.services.ignore import (
     KIND_MOVIE,
@@ -465,3 +467,50 @@ def test_a_series_row_never_borrows_a_films_weeks(harness: AppHarness) -> None:
 
     assert _chips(harness.client.get("/settings").text) == []
 
+
+
+def _ignore_and_land(harness: AppHarness, report_id: str) -> str:
+    response = harness.client.post(
+        "/ignore",
+        data={
+            "report_id": report_id,
+            "tmdb_id": "555",
+            "title": "Neon Rain",
+            "normalized_title": "neon rain",
+        },
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    return response.headers["location"]
+
+
+@pytest.mark.parametrize("crafted", [
+    "../settings",
+    "//evil.example/x",
+    "report-1/../../logout",
+    "report-1?status=added",
+    "report-1\n",
+    "x",
+])
+def test_a_crafted_report_id_never_becomes_part_of_the_redirect(
+    harness: AppHarness, crafted: str
+) -> None:
+    """The form's report id went into the Location path as sent. It could not leave this
+    site, but it had no business choosing where on it the browser went next."""
+    harness.activate()
+
+    assert _ignore_and_land(harness, crafted) == "/reports?status=ignored"
+
+
+def test_a_real_report_id_still_returns_to_its_week(harness: AppHarness) -> None:
+    harness.activate()
+
+    landed = _ignore_and_land(harness, "report-20261225-232408-5578")
+
+    assert landed == "/reports/report-20261225-232408-5578?status=ignored"
+
+
+def test_no_report_id_still_returns_to_the_list(harness: AppHarness) -> None:
+    harness.activate()
+
+    assert _ignore_and_land(harness, "") == "/reports?status=ignored"

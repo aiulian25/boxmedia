@@ -43,6 +43,7 @@ from app.services.scheduler import (
     STARTUP_GRACE_SECONDS,
     BoxMediaScheduler,
 )
+from tests.conftest import ReportOnlyPipeline
 
 INTERVAL_HOURS = 168
 THEN = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
@@ -56,7 +57,7 @@ def _report(run_at: datetime, *, trigger: str = RunTrigger.MANUAL, status: str =
     )
 
 
-class _Pipeline:
+class _Pipeline(ReportOnlyPipeline):
     def __init__(self, answer) -> None:  # noqa: ANN001
         self.answer = answer
 
@@ -156,7 +157,7 @@ def test_it_holds_no_chart_data(tmp_path: Path) -> None:
 
     assert set(stored) == {
         "schema_version", "outcome", "attempted_at", "finished_at", "succeeded_at", "changed_at",
-        "week_retries",
+        "week_retries", "row_retries",
     }
 
 
@@ -214,7 +215,7 @@ async def test_a_crash_inside_the_run_is_recorded_and_not_swallowed(tmp_path: Pa
 
 
 async def test_a_cancelled_run_keeps_its_attempt_and_claims_no_outcome(tmp_path: Path) -> None:
-    class _Hanging:
+    class _Hanging(ReportOnlyPipeline):
         async def run(self, **_: object) -> Report:
             await asyncio.sleep(3600)
 
@@ -371,7 +372,8 @@ def _clock_at(monkeypatch: pytest.MonkeyPatch, moment: datetime) -> None:
 
 def _due_weeks(tmp_path: Path) -> list[str]:
     """Through a new store and scheduler, as a restart would be."""
-    return _scheduler(tmp_path)._weeks_due_a_retry()
+    scheduler = _scheduler(tmp_path)
+    return scheduler._weeks_due_a_retry(scheduler._reports.list_reports())
 
 
 @pytest.mark.parametrize(
@@ -539,3 +541,52 @@ async def test_one_pass_stays_inside_the_weekly_cap(tmp_path: Path) -> None:
     await scheduler._run_scheduled()
 
     assert backfill.started[0] == [f"2026W{week}" for week in range(10, 22)]
+
+
+# --- reports still waiting on a title lookup ---
+
+
+def test_a_report_still_failing_spends_an_attempt_and_waits_longer_each_time(
+    tmp_path: Path,
+) -> None:
+    store = IngestionStateStore(tmp_path)
+
+    store.record_row_retries({"report-a": True}, retained={"report-a"}, now=THEN)
+    first = IngestionStateStore(tmp_path).row_retries()["report-a"]  # as after a restart
+    store.record_row_retries({"report-a": True}, retained={"report-a"}, now=THEN)
+    second = IngestionStateStore(tmp_path).row_retries()["report-a"]
+
+    assert (first.attempts, second.attempts) == (1, 2)
+    assert second.next_retry_at - THEN == 2 * (first.next_retry_at - THEN)
+
+
+def test_a_report_whose_titles_all_answered_is_forgotten(tmp_path: Path) -> None:
+    store = IngestionStateStore(tmp_path)
+    store.record_row_retries({"report-a": True}, retained={"report-a"}, now=THEN)
+
+    store.record_row_retries({"report-a": False}, retained={"report-a"}, now=LATER)
+
+    assert store.row_retries() == {}
+
+
+def test_retry_records_do_not_outlive_the_reports_they_describe(tmp_path: Path) -> None:
+    """Retention deleted the report, or its rows were fixed some other way."""
+    store = IngestionStateStore(tmp_path)
+    store.record_row_retries(
+        {"report-a": True, "report-b": True}, retained={"report-a", "report-b"}, now=THEN
+    )
+
+    store.record_row_retries({}, retained={"report-b"}, now=LATER)
+
+    assert set(store.row_retries()) == {"report-b"}
+
+
+def test_title_retries_and_week_retries_do_not_disturb_each_other(tmp_path: Path) -> None:
+    store = IngestionStateStore(tmp_path)
+    store.record_week_failure("2026W30", THEN)
+    store.record_row_retries({"report-a": True}, retained={"report-a"}, now=THEN)
+    store.record_attempt(LATER)  # a caller that knows only about the check itself
+    store.clear_week("2026W30")
+
+    assert store.week_retries() == {}
+    assert set(store.row_retries()) == {"report-a"}

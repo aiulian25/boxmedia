@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 # Roman numerals up to a sensible sequel count; longer sequels don't exist.
@@ -58,6 +59,13 @@ def _canonical_tokens(text: str) -> list[str]:
     return tokens
 
 
+# How many titles' normalized forms are remembered. The Library page normalizes every title
+# its libraries hold on every view, the same few thousand strings each time; a library far
+# larger than this just recomputes the overflow, as it always did.
+NORMALIZED_TITLES_REMEMBERED = 16_384
+
+
+@lru_cache(maxsize=NORMALIZED_TITLES_REMEMBERED)
 def normalize_title(title: str) -> str:
     """A canonical, comparable form of a movie title."""
     return " ".join(_canonical_tokens(title))

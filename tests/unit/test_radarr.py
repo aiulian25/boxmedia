@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import ssl
 import threading
@@ -658,3 +659,162 @@ async def test_an_odd_lookup_row_costs_only_that_row() -> None:
 
     assert [result.tmdb_id for result in await _client().lookup("x")] == [5]
 
+
+
+# --- one HTTP client per session ---
+
+
+@pytest.fixture
+def clients_made(monkeypatch: pytest.MonkeyPatch) -> list[httpx.AsyncClient]:
+    """Every HTTP client the Radarr wrapper builds, counted apart from the requests it sends."""
+    made: list[httpx.AsyncClient] = []
+
+    class _Counted(httpx.AsyncClient):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    monkeypatch.setattr("app.services.radarr.httpx.AsyncClient", _Counted)
+    return made
+
+
+def _mock_library_and_lookup() -> tuple[respx.Route, respx.Route]:
+    library = respx.get(f"{API}/movie").mock(return_value=httpx.Response(200, json=[]))
+    lookup = respx.get(f"{API}/movie/lookup").mock(return_value=httpx.Response(200, json=[]))
+    return library, lookup
+
+
+@respx.mock
+async def test_calls_outside_a_session_each_use_and_close_their_own_client(clients_made) -> None:
+    """What every page does today, and must go on doing: one call, one client, closed."""
+    _mock_library_and_lookup()
+    client = RadarrClient(BASE_URL, "apikey")
+
+    await client.list_movies()
+    await client.lookup("Neon Rain")
+
+    assert len(clients_made) == 2
+    assert all(made.is_closed for made in clients_made)
+
+
+@respx.mock
+async def test_a_session_shares_one_client_between_all_its_calls(clients_made) -> None:
+    """A run reads the library, then looks its titles up six at a time. Each call used to
+    build and tear down a client of its own: eleven for a ten-film chart."""
+    library, lookup = _mock_library_and_lookup()
+    client = RadarrClient(BASE_URL, "apikey")
+
+    async with client.session():
+        await client.list_movies()
+        await asyncio.gather(*[client.lookup(f"Film {number}") for number in range(10)])
+        assert len(clients_made) == 1
+        assert not clients_made[0].is_closed
+
+    assert library.call_count == 1
+    assert lookup.call_count == 10
+    assert len(clients_made) == 1
+    assert clients_made[0].is_closed
+
+
+@respx.mock
+async def test_a_session_closes_its_client_when_a_call_inside_it_fails(clients_made) -> None:
+    respx.get(f"{API}/movie").mock(return_value=httpx.Response(500))
+    client = RadarrClient(BASE_URL, "apikey")
+
+    with pytest.raises(RadarrError):
+        async with client.session():
+            await client.list_movies()
+
+    assert [made.is_closed for made in clients_made] == [True]
+
+
+@respx.mock
+async def test_a_session_closes_its_client_when_it_is_cancelled(clients_made) -> None:
+    """A restore or a shutdown cancels a run in the middle of a lookup."""
+    started = asyncio.Event()
+
+    async def never_answers(request: httpx.Request) -> httpx.Response:
+        started.set()
+        await asyncio.Event().wait()
+        return httpx.Response(200, json=[])
+
+    respx.get(f"{API}/movie").mock(side_effect=never_answers)
+    client = RadarrClient(BASE_URL, "apikey")
+
+    async def run() -> None:
+        async with client.session():
+            await client.list_movies()
+
+    task = asyncio.create_task(run())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert [made.is_closed for made in clients_made] == [True]
+
+
+@respx.mock
+async def test_a_session_that_made_no_call_builds_no_client(clients_made) -> None:
+    async with RadarrClient(BASE_URL, "apikey").session():
+        pass
+
+    assert clients_made == []
+
+
+@respx.mock
+async def test_after_a_session_a_call_is_on_its_own_again(clients_made) -> None:
+    _mock_library_and_lookup()
+    client = RadarrClient(BASE_URL, "apikey")
+    async with client.session():
+        await client.list_movies()
+
+    await client.list_movies()
+
+    assert len(clients_made) == 2
+    assert all(made.is_closed for made in clients_made)
+
+
+async def test_a_bad_ca_path_inside_a_session_is_still_a_connection_error(tmp_path: Path) -> None:
+    """The client is built by the first call, so failing to build it reads as it always did."""
+    client = RadarrClient(BASE_URL, "apikey", verify=str(tmp_path / "missing-ca.pem"))
+
+    with pytest.raises(RadarrConnectionError):
+        async with client.session():
+            await client.list_movies()
+
+
+# --- a library read is not published over a change made while it was in flight ---
+
+
+def _film(tmdb_id: int) -> RadarrMovie:
+    return RadarrMovie(tmdb_id=tmdb_id, title=f"Film {tmdb_id}", year=2026, has_file=True)
+
+
+def test_a_read_is_kept_when_nothing_changed_meanwhile() -> None:
+    snapshots = LibrarySnapshots()
+    seen = snapshots.version("app-1")
+
+    assert snapshots.put("app-1", {1: _film(1)}, since=seen) is True
+    assert snapshots.get("app-1") == {1: _film(1)}
+
+
+@pytest.mark.parametrize("change", ["forget", "clear"])
+def test_a_read_begun_before_a_write_is_not_published_after_it(change: str) -> None:
+    """An Add, an edit or a restore drops the read. A download that began before it would
+    otherwise arrive late and say, for the next minute, that the film is not there."""
+    snapshots = LibrarySnapshots()
+    seen = snapshots.version("app-1")
+    getattr(snapshots, change)(*(["app-1"] if change == "forget" else []))
+
+    assert snapshots.put("app-1", {1: _film(1)}, since=seen) is False
+    assert snapshots.get("app-1") is None
+
+
+def test_a_write_to_one_connection_does_not_block_another() -> None:
+    snapshots = LibrarySnapshots()
+    seen = snapshots.version("app-2")
+    snapshots.forget("app-1")
+
+    assert snapshots.put("app-2", {2: _film(2)}, since=seen) is True
+    assert snapshots.get("app-1") is None  # one connection's read never answers for another

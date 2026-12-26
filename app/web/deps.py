@@ -44,6 +44,10 @@ from app.services.users import THEME_DARK, User
 BRAND_NAME = "BoxMedia"
 RADARR_OPTIONS_TIMEOUT_SECONDS = 4.0
 RADARR_LIBRARY_TIMEOUT_SECONDS = 4.0
+# How long stored profiles and folders are shown before the servers are asked again, and the
+# key that keeps that to one refresh at a time however many pages ask.
+RADARR_OPTIONS_MAX_AGE_SECONDS = 15 * 60
+RADARR_OPTIONS_REFRESH_KEY = "radarr-options-refresh"
 # The three chips both Discover and the Calendar offer. Shared for the reason the banner
 # messages below are shared: two pages now ask the reader the same question, and a chip
 # labelled differently on one of them would read as a different filter. `all` first
@@ -77,6 +81,12 @@ DETAIL_STATUS_MESSAGES = {
     "ignored": (BANNER_SUCCESS, "Ignored — it won’t be added on any week."),
     "unignored": (BANNER_SUCCESS, "Removed from your ignore list."),
     "match_fixed": (BANNER_SUCCESS, "Match updated — you can add the title now."),
+    "titles_retried": (BANNER_SUCCESS, "Looked up again — every title now has an answer."),
+    "titles_still_failing": (
+        BANNER_ERROR,
+        "Radarr still did not answer for some titles. They will be retried automatically.",
+    ),
+    "retry_busy": (BANNER_ERROR, "Another run is in progress — try again in a moment."),
     "unchanged": (
         BANNER_SUCCESS,
         "Already up to date — this week’s chart hasn’t changed, so nothing was added.",
@@ -336,6 +346,7 @@ async def load_radarr_library(
         # treat None as "could not look" rather than "not there", so nothing downstream
         # has to know the difference.
         return None
+    seen = snapshots.version(app_id)
     try:
         client = radarr_client_for(request, app_id, timeout=RADARR_LIBRARY_TIMEOUT_SECONDS)
         library = await asyncio.wait_for(
@@ -346,7 +357,9 @@ async def load_radarr_library(
         return None
     radarr_backoff(request).note_success(app_id)
     by_tmdb = {movie.tmdb_id: movie for movie in library}
-    snapshots.put(app_id, by_tmdb)
+    # Not kept if the connection was written to while this was in flight: the list may
+    # predate the film that was just added, and would hide it for the next minute.
+    snapshots.put(app_id, by_tmdb, since=seen)
     return by_tmdb
 
 
@@ -475,6 +488,64 @@ async def refresh_stale_series_libraries(request: Request) -> None:
     await request.app.state.refresher.stale_series_libraries()
 
 
+# One refresh at a time of each, however many pages ask while it runs.
+SERIES_REFRESH_KEY = "series-libraries-refresh"
+CALENDAR_REFRESH_KEY = "calendar-refresh"
+
+
+async def top_up_series_libraries(request: Request) -> None:
+    """Bring the Sonarr snapshots up to date without making a page wait for them.
+
+    A page used to wait for every stale connection to be read again, though it already
+    held that connection's series and one slow server held up all of it. A snapshot that
+    exists is shown as it is and refreshed behind the response. Only a connection that has
+    never been read is waited for, since there is nothing of it to show, and that wait is
+    bounded by the refresher's own timeout.
+    """
+    cache = request.app.state.series_cache
+    apps = request.app.state.apps.list_apps(KIND_SONARR)
+    never_read = any(cache.last_read_at(app.id) is None for app in apps)
+    if never_read:
+        await refresh_stale_series_libraries(request)
+        return
+    worth_asking = any(
+        cache.is_stale(app.id) and not radarr_backoff(request).should_skip(app.id)
+        for app in apps
+    )
+    if worth_asking:
+        request.app.state.background.start(
+            SERIES_REFRESH_KEY, lambda: _refresh_series_behind_the_page(request.app)
+        )
+
+
+async def _refresh_series_behind_the_page(app: FastAPI) -> None:
+    await app.state.refresher.stale_series_libraries()
+    # A connection removed while its library was being read would be saved back by that
+    # read, and go on decorating cards for a server that is no longer configured.
+    configured = {held.id for held in app.state.apps.list_apps(KIND_SONARR)}
+    for app_id in app.state.series_cache.load_all():
+        if app_id not in configured:
+            app.state.series_cache.forget(app_id)
+
+
+async def top_up_calendar(request: Request) -> None:
+    """The same for the calendar: what is cached is shown, and refreshed behind the page
+    once it has aged out. Only an install that has never fetched it waits."""
+    cache = request.app.state.calendar_cache
+    if not cache.is_stale():
+        return
+    if cache.fetched_at() is None:
+        await refresh_calendar(request)
+        return
+    request.app.state.background.start(
+        CALENDAR_REFRESH_KEY, lambda: _refresh_calendar_behind_the_page(request.app)
+    )
+
+
+async def _refresh_calendar_behind_the_page(app: FastAPI) -> None:
+    await app.state.refresher.calendar()
+
+
 async def refresh_calendar(request: Request) -> bool:
     """This install's merged calendar, re-read. True when every connection answered.
 
@@ -509,6 +580,8 @@ async def load_all_radarr_options(request: Request) -> dict[str, RadarrOptions]:
     results = await asyncio.gather(
         *[load_radarr_options(request, app.id) for app in apps]
     )
+    # Whoever asked, Settings included, the stored copy is as fresh as it can be made.
+    request.app.state.radarr_options.note_refreshed()
     return dict(zip([app.id for app in apps], results, strict=True))
 
 
@@ -528,6 +601,30 @@ def cached_radarr_options(request: Request) -> dict[str, RadarrOptions]:
     disabled, saying to set a quality and folder — which is advice, not a wrong claim.
     """
     return request.app.state.radarr_options.load_all()
+
+
+def radarr_options_for_display(request: Request) -> dict[str, RadarrOptions]:
+    """`cached_radarr_options`, topped up behind the response when it is missing or old.
+
+    For the weekly view and the search results, which used to ask every Radarr for its
+    profiles and folders on every view: two requests per connection to draw a menu. They
+    now draw it from disk. A connection with nothing stored yet shows as not ready until
+    the refresh lands, and Add and Upgrade still ask the server itself before sending.
+    """
+    cache = request.app.state.radarr_options
+    cached = cache.load_all()
+    apps = request.app.state.apps.list_apps()
+    nothing_stored = any(app.id not in cached or cached[app.id].is_empty() for app in apps)
+    if apps and (nothing_stored or cache.is_older_than(RADARR_OPTIONS_MAX_AGE_SECONDS)):
+        request.app.state.background.start(
+            RADARR_OPTIONS_REFRESH_KEY, lambda: _refresh_radarr_options(request)
+        )
+    return cached
+
+
+async def _refresh_radarr_options(request: Request) -> None:
+    """Ask every Radarr for its options; `load_radarr_options` stores what changed."""
+    await load_all_radarr_options(request)
 
 
 async def load_all_radarr_libraries(

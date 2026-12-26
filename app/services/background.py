@@ -45,6 +45,12 @@ class SingleFlight:
         self._tasks[key] = task
         return True
 
+    def is_running(self, key: str) -> bool:
+        """Whether work under `key` is under way: what lets a page say "refreshing" and
+        mean it, and not say it about a refresh that failed and is over."""
+        running = self._tasks.get(key)
+        return running is not None and not running.done()
+
     async def _guarded(self, key: str, work: Callable[[], Awaitable[None]]) -> None:
         try:
             await work()

@@ -9,6 +9,7 @@ ever been fetched, the UI falls back to plain text entry (never a dead-end).
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -72,6 +73,17 @@ class RadarrOptionsCache:
         # connection's entry is silently dropped. Always taken BEFORE the filestore
         # lock and never the other way round, so the pair cannot deadlock.
         self._lock = threading.Lock()
+        # When the servers were last asked, in this process. Not stored: after a restart the
+        # first page that shows these asks again, which is the right answer to "how old?".
+        self._refreshed_at: float | None = None
+
+    def note_refreshed(self) -> None:
+        """The servers were just asked, whether or not every one of them answered."""
+        self._refreshed_at = time.monotonic()
+
+    def is_older_than(self, seconds: float) -> bool:
+        """Whether the servers have gone unasked for longer than `seconds`."""
+        return self._refreshed_at is None or time.monotonic() - self._refreshed_at > seconds
 
     def _load_all(self) -> dict[str, RadarrOptions]:
         if not self._path.exists():

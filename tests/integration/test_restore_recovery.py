@@ -36,7 +36,7 @@ from app.services.maintenance import (
 )
 from app.services.users import UserStore
 from app.web.settings import SettingsStatus
-from tests.conftest import AppHarness, CsrfClient, build_harness
+from tests.conftest import AppHarness, CsrfClient, ReportOnlyPipeline, build_harness
 from tests.integration.test_backup import _make_settings, _seed_report
 
 OLD_MARKER = "old state"
@@ -455,7 +455,7 @@ async def test_a_scheduled_job_is_skipped_while_the_door_is_closed() -> None:
 
     gate = MaintenanceGate()
 
-    class _Pipeline:
+    class _Pipeline(ReportOnlyPipeline):
         runs = 0
 
         async def run(self, **_: object) -> None:
@@ -476,7 +476,7 @@ def test_a_scheduled_job_holds_the_gate_while_it_runs() -> None:
     gate = MaintenanceGate()
     seen: list[bool] = []
 
-    class _Pipeline:
+    class _Pipeline(ReportOnlyPipeline):
         async def run(self, **_: object) -> object:
             # A restore arriving now has to wait: it cannot enter with this still running.
             def try_exclusive() -> None:

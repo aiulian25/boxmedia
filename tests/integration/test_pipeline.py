@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -24,9 +26,15 @@ from app.services.boxoffice import (
 from app.services.corrections import Correction, CorrectionStore
 from app.services.filters import FiltersConfig, FiltersStore
 from app.services.ignore import IgnoreStore
-from app.services.ingestion_state import IngestionStateStore
-from app.services.pipeline import CARD_GENRES, RECONCILE_CONCURRENCY, Pipeline
-from app.services.radarr import RadarrLookupResult, RadarrMovie
+from app.services.ingestion_state import IngestionStateStore, WeekRetry
+from app.services.pipeline import CARD_GENRES, IDENTITY_MAX_AGE, RECONCILE_CONCURRENCY, Pipeline
+from app.services.radarr import (
+    LibrarySnapshots,
+    RadarrClient,
+    RadarrError,
+    RadarrLookupResult,
+    RadarrMovie,
+)
 from app.services.release_ids import RELEASE_IDS_FILENAME, ReleaseIdCache
 from app.services.reports import (
     MATCHED_BY_GUESS,
@@ -40,7 +48,7 @@ from app.services.reports import (
     RunTrigger,
 )
 from app.services.scheduler import BoxMediaScheduler
-from tests.conftest import AppHarness
+from tests.conftest import AppHarness, SessionlessRadarr
 
 APP_ID = "app-primary"
 # The one test below that drives the REAL Radarr client rather than FakeRadarr — a
@@ -62,7 +70,7 @@ def _lookup(
     )
 
 
-class FakeRadarr:
+class FakeRadarr(SessionlessRadarr):
     def __init__(self, library: list[RadarrMovie], lookup_map: dict[str, list[RadarrLookupResult]]):
         self.library = library
         self.lookup_map = lookup_map
@@ -1058,13 +1066,13 @@ async def test_the_configured_region_reaches_the_scrape(env) -> None:
     without a restart."""
     seen: dict[str, object] = {}
 
-    async def _capture(*, snapshot_dir, url, week, top_n, area):  # noqa: ANN001, ANN202
+    async def _capture(*, snapshot_dir, url, week, top_n, area, skipped):  # noqa: ANN001, ANN202
         seen["area"] = area
         raise ScrapeError("stop here — the region is what's under test")
 
     radarr = CountingRadarr([], {})
     pipeline, _ = _build_pipeline(env, radarr, _config(), _chart())
-    pipeline._fetch_chart = pipeline._default_fetch_chart
+    pipeline._fetch_chart = None  # the real source, not the injected chart
     pipeline._region = lambda: "DE"
     import app.services.boxoffice as boxoffice_module
 
@@ -1689,3 +1697,732 @@ async def test_a_film_with_unknown_weeks_is_stored_as_unknown_and_renders(
     assert "Film 1" in page
     assert "Wk None" not in page
 
+
+
+async def test_a_run_asks_for_its_posters_so_a_new_film_is_not_a_placeholder(env) -> None:
+    """Pages never wait for a poster, so a film new to the chart showed a placeholder the
+    first time its week was opened. A film Radarr could not identify has none to ask for."""
+    radarr = FakeRadarr([], {"Neon Rain": [_lookup(555, "Neon Rain", 2025, ("Action",), 7.2)],
+                             "Obscure Doc": []})
+    wanted: list[str] = []
+    pipeline, _ = _build_pipeline(
+        env, radarr, FiltersConfig(), [_entry(1, "Neon Rain"), _entry(2, "Obscure Doc")],
+        want_posters=wanted.extend,
+    )
+
+    await pipeline.run(trigger=RunTrigger.MANUAL)
+
+    assert wanted == ["http://poster/555.jpg"]
+
+
+RADARR_URL = "http://radarr.local:7878"
+RADARR_API = f"{RADARR_URL}/api/v3"
+
+
+@pytest.fixture
+def radarr_clients_made(monkeypatch: pytest.MonkeyPatch) -> list[httpx.AsyncClient]:
+    """Every HTTP client the real Radarr wrapper builds during a run."""
+    made: list[httpx.AsyncClient] = []
+
+    class _Counted(httpx.AsyncClient):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    monkeypatch.setattr("app.services.radarr.httpx.AsyncClient", _Counted)
+    return made
+
+
+@respx.mock
+async def test_a_run_makes_all_its_radarr_calls_on_one_client(env, radarr_clients_made) -> None:
+    """Ten films used to mean eleven clients built and torn down: one for the library and
+    one per lookup. The requests are all still made; they share one client."""
+    library = respx.get(f"{RADARR_API}/movie").mock(return_value=httpx.Response(200, json=[]))
+    lookup = respx.get(f"{RADARR_API}/movie/lookup").mock(
+        return_value=httpx.Response(200, json=[])
+    )
+    entries = [_entry(rank, f"Film {rank}") for rank in range(1, 11)]
+    pipeline, _ = _build_pipeline(
+        env, RadarrClient(RADARR_URL, "apikey"), FiltersConfig(), entries
+    )
+
+    report = await pipeline.run(trigger=RunTrigger.MANUAL)
+
+    assert report.status == RunStatus.OK
+    assert library.call_count == 1
+    assert lookup.call_count == len(entries)
+    assert len(radarr_clients_made) == 1
+    assert radarr_clients_made[0].is_closed
+
+
+@respx.mock
+async def test_a_failed_library_read_still_closes_the_runs_client(
+    env, radarr_clients_made
+) -> None:
+    respx.get(f"{RADARR_API}/movie").mock(return_value=httpx.Response(500))
+    pipeline, _ = _build_pipeline(
+        env, RadarrClient(RADARR_URL, "apikey"), FiltersConfig(), [_entry(1, "Neon Rain")]
+    )
+
+    report = await pipeline.run(trigger=RunTrigger.MANUAL)
+
+    assert report.status == RunStatus.RADARR_FAILED
+    assert [made.is_closed for made in radarr_clients_made] == [True]
+
+
+async def test_a_run_hands_its_library_read_to_the_pages(env) -> None:
+    """The report a run redirects to used to download the same library a second time."""
+    snapshots = LibrarySnapshots()
+    held = RadarrMovie(tmdb_id=555, title="Neon Rain", year=2025, has_file=True)
+    pipeline, _ = _build_pipeline(
+        env, FakeRadarr([held], {"Neon Rain": [_lookup(555, "Neon Rain", 2025, (), 7.2)]}),
+        FiltersConfig(), [_entry(1, "Neon Rain")], library_snapshots=snapshots,
+    )
+
+    await pipeline.run(trigger=RunTrigger.MANUAL)
+
+    assert snapshots.get(APP_ID) == {555: held}
+    assert snapshots.get("another-connection") is None
+
+
+async def test_a_library_read_overtaken_by_an_add_is_not_handed_over(env) -> None:
+    """The run still uses what it read. The pages must not be told it for the next minute."""
+    snapshots = LibrarySnapshots()
+
+    class _AddedMeanwhile(FakeRadarr):
+        async def list_movies(self) -> list[RadarrMovie]:
+            library = await super().list_movies()
+            snapshots.forget(APP_ID)  # what an Add from a page does while this is in flight
+            return library
+
+    pipeline, _ = _build_pipeline(
+        env, _AddedMeanwhile([], {"Neon Rain": []}), FiltersConfig(),
+        [_entry(1, "Neon Rain")], library_snapshots=snapshots,
+    )
+
+    report = await pipeline.run(trigger=RunTrigger.MANUAL)
+
+    assert report.status == RunStatus.OK
+    assert snapshots.get(APP_ID) is None
+
+
+# --- one read of the history per run ---
+
+
+def _count_history_reads(store: ReportsStore, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    reads: list[int] = []
+    real = store.list_reports
+
+    def counted() -> list[Report]:
+        reads.append(1)
+        return real()
+
+    monkeypatch.setattr(store, "list_reports", counted)
+    return reads
+
+
+async def test_a_revised_week_reads_the_history_once(env, monkeypatch) -> None:
+    """It used to read every stored report five times: to compare, to check for a cut-off
+    page, to reuse the id, to drop duplicates and to apply retention."""
+    radarr = FakeRadarr([], {"Neon Rain": [], "Skin Crawl": []})
+    pipeline, store = _build_pipeline(env, radarr, _config(), _chart(gross=5_000_000))
+    first = await pipeline.run_with_outcome(trigger=RunTrigger.MANUAL, week="2026W30")
+    revised, _ = _build_pipeline(env, radarr, _config(), _chart(gross=6_000_000))
+    reads = _count_history_reads(revised._reports, monkeypatch)
+
+    second = await revised.run_with_outcome(trigger=RunTrigger.MANUAL, week="2026W30")
+
+    assert len(reads) == 1
+    assert first.changed and second.changed
+    assert second.report.id == first.report.id  # the week keeps its link
+    assert second.report.movies[0].gross_amount == 6_000_000
+    assert [report.id for report in second.history] == [second.report.id]
+    assert second.history_version == store.version()
+
+
+async def test_an_unchanged_week_reads_the_history_once_and_writes_nothing(
+    env, monkeypatch
+) -> None:
+    radarr = FakeRadarr([], {"Neon Rain": [], "Skin Crawl": []})
+    pipeline, store = _build_pipeline(env, radarr, _config(), _chart())
+    first = await pipeline.run_with_outcome(trigger=RunTrigger.MANUAL, week="2026W30")
+    stored_file = next(env[0].history_dir.glob("report-*.json"))
+    bytes_before, version_before = stored_file.read_bytes(), store.version()
+    reads = _count_history_reads(store, monkeypatch)
+
+    again = await pipeline.run_with_outcome(trigger=RunTrigger.SCHEDULED, week="2026W30")
+
+    assert len(reads) == 1
+    assert again.changed is False
+    assert again.report.id == first.report.id
+    assert stored_file.read_bytes() == bytes_before
+    assert store.version() == version_before == again.history_version
+
+
+async def test_a_report_deleted_during_a_run_is_not_brought_back_under_its_old_id(
+    env, monkeypatch
+) -> None:
+    """The run read the history, then spent a while on Radarr. The admin deleted the week's
+    report in that time. Writing from the list read at the start would reuse the id of
+    something that no longer exists; the run sees the change and reads again."""
+    quiet = FakeRadarr([], {"Neon Rain": [], "Skin Crawl": []})
+    pipeline, store = _build_pipeline(env, quiet, _config(), _chart(gross=5_000_000))
+    first = await pipeline.run(trigger=RunTrigger.MANUAL, week="2026W30")
+
+    class _DeletedMeanwhile(FakeRadarr):
+        async def list_movies(self) -> list[RadarrMovie]:
+            store.delete(first.id)
+            return await super().list_movies()
+
+    revised, _ = _build_pipeline(
+        env, _DeletedMeanwhile([], {"Neon Rain": [], "Skin Crawl": []}), _config(),
+        _chart(gross=6_000_000),
+    )
+    reads = _count_history_reads(revised._reports, monkeypatch)
+
+    second = await revised.run_with_outcome(trigger=RunTrigger.MANUAL, week="2026W30")
+
+    assert len(reads) == 2  # once at the start, once on seeing the change
+    assert second.report.id != first.id
+    assert [report.id for report in store.list_reports()] == [second.report.id]
+
+
+async def test_a_run_reads_its_settings_once(env) -> None:
+    """The source fetch used to read the region and depth a second time."""
+    asked = {"region": 0, "chart_size": 0}
+
+    def region() -> str:
+        asked["region"] += 1
+        return "GB"
+
+    def chart_size() -> int:
+        asked["chart_size"] += 1
+        return 10
+
+    async def _capture(*, snapshot_dir, url, week, top_n, area, skipped):  # noqa: ANN001, ANN202
+        asked["fetched"] = (area, top_n)
+        raise ScrapeError("stop here — the settings are what is under test")
+
+    pipeline, _ = _build_pipeline(
+        env, CountingRadarr([], {}), _config(), _chart(), region=region, chart_size=chart_size
+    )
+    pipeline._fetch_chart = None  # the real source, not the injected chart
+    import app.services.boxoffice as boxoffice_module
+
+    original = boxoffice_module.fetch_weekly_chart
+    boxoffice_module.fetch_weekly_chart = _capture
+    try:
+        await pipeline.run(trigger=RunTrigger.MANUAL, week="2026W02")
+    finally:
+        boxoffice_module.fetch_weekly_chart = original
+
+    assert asked == {"region": 1, "chart_size": 1, "fetched": ("GB", 10)}
+
+
+class _NoBackfill:
+    def __init__(self) -> None:
+        self.started: list[list[str]] = []
+
+    def start(self, weeks: list[str]) -> bool:
+        self.started.append(weeks)
+        return True
+
+
+async def test_an_unchanged_scheduled_check_reads_the_history_once(env, monkeypatch) -> None:
+    """The run, the missing-week check and the retry check each read every stored report:
+    three scans to find that nothing had changed. The scheduler now asks the run's view."""
+    radarr = FakeRadarr([], {"Neon Rain": [], "Skin Crawl": []})
+    pipeline, store = _build_pipeline(env, radarr, _config(), _chart())
+    await pipeline.run(trigger=RunTrigger.SCHEDULED)
+    backfill = _NoBackfill()
+    scheduler = BoxMediaScheduler(pipeline, interval_hours=168, reports=store, backfill=backfill)
+    reads = _count_history_reads(store, monkeypatch)
+
+    await scheduler._run_scheduled()
+
+    assert len(reads) == 1
+    assert backfill.started == []  # one week held, so nothing is missing
+
+
+async def test_the_scheduler_reads_again_when_the_history_moved_after_the_run(
+    env, monkeypatch
+) -> None:
+    """A report saved between the run and the scheduler's own questions: the run's view is
+    no longer the history, so it is not trusted."""
+    radarr = FakeRadarr([], {"Neon Rain": [], "Skin Crawl": []})
+    pipeline, store = _build_pipeline(env, radarr, _config(), _chart())
+    outcome = await pipeline.run_with_outcome(trigger=RunTrigger.SCHEDULED, week="2026W30")
+    scheduler = BoxMediaScheduler(pipeline, interval_hours=168, reports=store)
+    reads = _count_history_reads(store, monkeypatch)
+
+    still_current = scheduler._history_after(outcome)
+    store.save(Report(
+        id="report-20260801-000000-late", run_at="2026-08-01T00:00:00+00:00",
+        trigger=RunTrigger.MANUAL, status=RunStatus.OK, week="2026W28",
+        totals=ReportTotals(movies=0, matched=0),
+    ))
+    after_a_save = scheduler._history_after(outcome)
+
+    assert still_current is outcome.history
+    assert len(reads) == 1
+    assert {report.week for report in after_a_save} == {"2026W30", "2026W28"}
+
+
+# --- a newer week that was set aside is said, not swallowed ---
+
+
+def _real_source(pipeline, monkeypatch, *, skipping: list[tuple[str, str]]):  # noqa: ANN001, ANN202
+    """Run through the real fetch path, with Box Office Mojo answering from here."""
+    import app.services.boxoffice as boxoffice_module
+
+    async def _fetch(*, snapshot_dir, url, week, top_n, area, skipped):  # noqa: ANN001, ANN202
+        skipped.extend(boxoffice_module.SkippedWeek(*item) for item in skipping)
+        return "2026W30", _chart()
+
+    pipeline._fetch_chart = None
+    monkeypatch.setattr(boxoffice_module, "fetch_weekly_chart", _fetch)
+
+
+async def test_a_week_shown_in_place_of_a_broken_newer_one_says_so(env, monkeypatch) -> None:
+    """The older chart used to be stored as if it were simply the latest."""
+    radarr = FakeRadarr([], {"Neon Rain": [], "Skin Crawl": []})
+    pipeline, store = _build_pipeline(env, radarr, _config(), _chart())
+    _real_source(pipeline, monkeypatch, skipping=[("2026W31", "rank 1 has no gross")])
+
+    outcome = await pipeline.run_with_outcome(trigger=RunTrigger.SCHEDULED)
+
+    note = store.get(outcome.report.id).source_note
+    assert "2026W31" in note and "rank 1 has no gross" in note and "2026W30" in note
+    audit_line = env[1]._path.read_text(encoding="utf-8").splitlines()[-1]
+    assert '"skipped_weeks": "2026W31"' in audit_line
+
+
+async def test_the_note_goes_when_the_newer_week_reads_again(env, monkeypatch) -> None:
+    """Same chart, nothing set aside this time: the figures are not rewritten, the note is
+    removed, and the run still counts as unchanged."""
+    radarr = FakeRadarr([], {"Neon Rain": [], "Skin Crawl": []})
+    pipeline, store = _build_pipeline(env, radarr, _config(), _chart())
+    _real_source(pipeline, monkeypatch, skipping=[("2026W31", "rank 1 has no gross")])
+    first = await pipeline.run_with_outcome(trigger=RunTrigger.SCHEDULED)
+    _real_source(pipeline, monkeypatch, skipping=[])
+
+    second = await pipeline.run_with_outcome(trigger=RunTrigger.SCHEDULED)
+
+    assert second.changed is False
+    assert second.report.id == first.report.id
+    stored = store.get(first.report.id)
+    assert stored.source_note is None
+    assert stored.run_at == first.report.run_at  # the chart itself was not written again
+
+
+async def test_an_ordinary_run_carries_no_note(env) -> None:
+    radarr = FakeRadarr([], {"Neon Rain": [], "Skin Crawl": []})
+    pipeline, _ = _build_pipeline(env, radarr, _config(), _chart())
+
+    report = await pipeline.run(trigger=RunTrigger.SCHEDULED)
+
+    assert report.source_note is None
+
+
+# --- a title whose lookup failed is asked about again ---
+
+
+class _FlakyRadarr(FakeRadarr):
+    """Answers, except for the titles it is told to fail, and remembers what it was asked."""
+
+    def __init__(self, library, lookup_map) -> None:  # noqa: ANN001
+        super().__init__(library, lookup_map)
+        self.down: set[str] = set()
+        self.asked: list[str] = []
+
+    async def lookup(self, term: str) -> list[RadarrLookupResult]:
+        self.asked.append(term)
+        if term in self.down:
+            raise RadarrError("Radarr returned HTTP 503")
+        return await super().lookup(term)
+
+
+def _two_film_radarr() -> _FlakyRadarr:
+    return _FlakyRadarr(
+        [RadarrMovie(tmdb_id=555, title="Neon Rain", year=2025, has_file=True),
+         RadarrMovie(tmdb_id=666, title="Skin Crawl", year=2025, has_file=False)],
+        {"Neon Rain": [_lookup(555, "Neon Rain", 2025, ("Action",), 7.2)],
+         "Skin Crawl": [_lookup(666, "Skin Crawl", 2025, ("Horror",), 6.0)]},
+    )
+
+
+def _scheduled(env, radarr):  # noqa: ANN001, ANN202
+    """A scheduler over the stored data, built new each time as a restart would."""
+    pipeline, store = _build_pipeline(env, radarr, _config(), _chart())
+    ingestion = IngestionStateStore(env[0].config_dir)
+    scheduler = BoxMediaScheduler(
+        pipeline, interval_hours=168, reports=store, backfill=_NoBackfill(), ingestion=ingestion
+    )
+    return scheduler, store, ingestion
+
+
+async def test_a_title_radarr_could_not_look_up_is_retried_on_an_unchanged_chart(env) -> None:
+    """One lookup answered 503. The report was saved with that row marked, and every later
+    check found the chart unchanged, asked Radarr nothing and left the mark for good."""
+    radarr = _two_film_radarr()
+    radarr.down = {"Skin Crawl"}
+    scheduler, store, ingestion = _scheduled(env, radarr)
+    await scheduler._run_scheduled()
+    saved = store.list_reports()[0]
+    assert saved.status == RunStatus.OK and saved.totals.matched == 1
+    assert [row.action for row in saved.movies] == [MovieAction.NONE, MovieAction.ERROR]
+    assert radarr.asked == ["Neon Rain", "Skin Crawl"]  # not retried seconds after failing
+
+    # Still down at the next check, after a restart: one attempt spent, then a wait.
+    radarr.asked.clear()
+    scheduler, store, ingestion = _scheduled(env, radarr)
+    await scheduler._run_scheduled()
+    await scheduler._run_scheduled()
+    assert radarr.asked == ["Skin Crawl"]  # the second check was inside the backoff
+    assert ingestion.row_retries()[saved.id].attempts == 1
+
+    # The wait passes and Radarr is back, with the chart exactly as it was.
+    waited = ingestion.row_retries()[saved.id]
+    ingestion._save(
+        ingestion.load(), ingestion.week_retries(),
+        {saved.id: WeekRetry(waited.attempts, datetime(2020, 1, 1, tzinfo=UTC))},
+    )
+    radarr.down.clear()
+    radarr.asked.clear()
+    scheduler, store, ingestion = _scheduled(env, radarr)
+    await scheduler._run_scheduled()
+
+    reports = store.list_reports()
+    assert [report.id for report in reports] == [saved.id]  # same report, no extra chart
+    repaired = reports[0]
+    assert radarr.asked == ["Skin Crawl"]  # one title, not the whole chart
+    assert repaired.run_at == saved.run_at
+    assert [row.gross_amount for row in repaired.movies] == [
+        row.gross_amount for row in saved.movies
+    ]
+    assert repaired.movies[1].tmdb_id == 666
+    assert repaired.movies[1].status == MovieStatus.WANTED
+    assert (repaired.totals.movies, repaired.totals.matched) == (2, 2)
+    assert radarr.added == []  # looked up, never added
+    assert ingestion.row_retries() == {}
+
+
+async def test_a_correction_made_while_a_title_waited_is_not_overwritten(env) -> None:
+    """The admin chose the film by hand while Radarr was down. The retry's own answer for
+    that row arrives later and must give way."""
+    radarr = _two_film_radarr()
+    radarr.down = {"Skin Crawl"}
+    pipeline, store = _build_pipeline(env, radarr, _config(), _chart())
+    saved = await pipeline.run(trigger=RunTrigger.SCHEDULED)
+    radarr.down.clear()
+
+    class _CorrectedMeanwhile(_FlakyRadarr):
+        async def lookup(self, term: str) -> list[RadarrLookupResult]:
+            answer = await super().lookup(term)
+            stored = store.get(saved.id)
+            chosen = stored.movies[1].model_copy(update={
+                "tmdb_id": 999, "action": MovieAction.NONE, "detail": None,
+                "status": MovieStatus.MISSING,
+            })
+            store.save(stored.model_copy(update={"movies": [stored.movies[0], chosen]}))
+            return answer
+
+    slow = _CorrectedMeanwhile(radarr.library, radarr.lookup_map)
+    retrying, _ = _build_pipeline(env, slow, _config(), _chart())
+
+    outcome = await retrying.repair_rows([saved.id])
+
+    assert outcome[saved.id].repaired == 0
+    assert store.get(saved.id).movies[1].tmdb_id == 999
+
+
+async def test_a_title_radarr_does_not_know_is_not_retried(env) -> None:
+    """Radarr answered: nothing. That is an answer, and asking again would not change it."""
+    radarr = _two_film_radarr()
+    radarr.lookup_map["Skin Crawl"] = []
+    pipeline, store = _build_pipeline(env, radarr, _config(), _chart())
+    saved = await pipeline.run(trigger=RunTrigger.SCHEDULED)
+    radarr.asked.clear()
+
+    assert await pipeline.repair_rows([saved.id]) == {}
+    assert radarr.asked == []
+
+
+async def test_a_retry_that_cannot_read_the_library_changes_nothing(env) -> None:
+    radarr = _two_film_radarr()
+    radarr.down = {"Skin Crawl"}
+    pipeline, store = _build_pipeline(env, radarr, _config(), _chart())
+    saved = await pipeline.run(trigger=RunTrigger.SCHEDULED)
+    bytes_before = next(env[0].history_dir.glob("report-*.json")).read_bytes()
+
+    class _LibraryDown(_FlakyRadarr):
+        async def list_movies(self) -> list[RadarrMovie]:
+            raise RadarrError("Radarr returned HTTP 503")
+
+    retrying, _ = _build_pipeline(env, _LibraryDown([], {}), _config(), _chart())
+
+    outcome = await retrying.repair_rows([saved.id])
+
+    assert (outcome[saved.id].retried, outcome[saved.id].still_failing) == (1, 1)
+    assert next(env[0].history_dir.glob("report-*.json")).read_bytes() == bytes_before
+
+
+# --- a film settled once is not searched for again on a revision ---
+
+TEN_TITLES = [f"Film {number}" for number in range(1, 11)]
+
+
+def _released(rank: int, title: str, *, gross: int = 1_000_000, release: str | None = None):  # noqa: ANN202
+    """A chart row that links its release page, as Mojo's real rows do."""
+    return BoxOfficeEntry(
+        rank=rank, title=title, gross_amount=gross, weeks_in_release=1,
+        release_path=release or f"/release/rl{rank}/",
+    )
+
+
+def _ten_film_radarr() -> _FlakyRadarr:
+    return _FlakyRadarr([], {
+        title: [_lookup(1000 + rank, title, 2026, ("Drama",), 7.0)]
+        for rank, title in enumerate(TEN_TITLES, start=1)
+    })
+
+
+def _ten_film_chart(*, top_gross: int = 9_000_000) -> list[BoxOfficeEntry]:
+    return [
+        _released(rank, title, gross=top_gross if rank == 1 else (11 - rank) * 100_000)
+        for rank, title in enumerate(TEN_TITLES, start=1)
+    ]
+
+
+async def _stored_then_revised(env, radarr, first, second, **second_kwargs):  # noqa: ANN001, ANN202
+    """Store `first` for a week, then fetch the same week again as `second`."""
+    pipeline, store = _build_pipeline(env, radarr, _config(), first)
+    stored = await pipeline.run(trigger=RunTrigger.SCHEDULED, week="2026W30")
+    radarr.asked.clear()
+    revising, _ = _build_pipeline(env, radarr, _config(), second, **second_kwargs)
+    revised = await revising.run(trigger=RunTrigger.SCHEDULED, week="2026W30")
+    return stored, revised, store
+
+
+async def test_a_figures_only_revision_searches_for_no_film_it_already_settled(env) -> None:
+    """One gross moved on a ten-film chart. All ten titles used to be searched again."""
+    radarr = _ten_film_radarr()
+
+    stored, revised, _ = await _stored_then_revised(
+        env, radarr, _ten_film_chart(), _ten_film_chart(top_gross=9_500_000)
+    )
+
+    assert radarr.asked == []
+    assert revised.id == stored.id
+    assert revised.movies[0].gross_amount == 9_500_000  # the figures are this fetch's
+    assert [row.tmdb_id for row in revised.movies] == [row.tmdb_id for row in stored.movies]
+    assert [row.rating for row in revised.movies] == [7.0] * 10
+    assert {row.confirmed_by for row in revised.movies} == {"title"}
+    assert [row.confirmed_at for row in revised.movies] == [
+        row.confirmed_at for row in stored.movies  # its age still counts from the search
+    ]
+
+
+async def test_where_a_kept_film_stands_in_the_library_is_worked_out_again(env) -> None:
+    """Only the identity is kept. Somebody added the film between the two fetches."""
+    radarr = _ten_film_radarr()
+    pipeline, _ = _build_pipeline(env, radarr, _config(), _ten_film_chart())
+    stored = await pipeline.run(trigger=RunTrigger.SCHEDULED, week="2026W30")
+    radarr.library = [RadarrMovie(tmdb_id=1001, title="Film 1", year=2026, has_file=True)]
+    radarr.asked.clear()
+    revising, _ = _build_pipeline(
+        env, radarr, _config(), _ten_film_chart(top_gross=9_500_000)
+    )
+
+    revised = await revising.run(trigger=RunTrigger.SCHEDULED, week="2026W30")
+
+    assert radarr.asked == []
+    assert stored.movies[0].status == MovieStatus.MISSING
+    assert revised.movies[0].status == MovieStatus.IN_LIBRARY
+    assert revised.totals.matched == 1
+
+
+async def test_one_new_film_among_nine_settled_ones_is_the_only_search(env) -> None:
+    radarr = _ten_film_radarr()
+    radarr.lookup_map["Newcomer"] = [_lookup(2000, "Newcomer", 2026, ("Drama",), 6.5)]
+    second = _ten_film_chart()
+    second[9] = _released(10, "Newcomer", release="/release/rl99/")
+
+    _, revised, _ = await _stored_then_revised(env, radarr, _ten_film_chart(), second)
+
+    assert radarr.asked == ["Newcomer"]
+    assert revised.movies[9].tmdb_id == 2000
+
+
+async def test_the_same_title_on_another_release_is_searched_for(env) -> None:
+    """A remake and a re-release carry the title and a different release page. On a chart
+    being revised anyway, that row is not kept on its title, rank and takings: all three
+    are what they were. (A changed link on a week whose figures did not move rewrites
+    nothing at all; `test_a_release_link_alone_does_not_rewrite_a_stored_week` holds that.)"""
+    radarr = _ten_film_radarr()
+    second = _ten_film_chart()
+    second[0] = _released(1, "Film 1", gross=9_000_000, release="/release/rl-remake/")
+    second[9] = _released(10, "Film 10", gross=150_000)  # the revision itself
+
+    await _stored_then_revised(env, radarr, _ten_film_chart(), second)
+
+    assert radarr.asked == ["Film 1"]
+
+
+async def test_a_chart_from_another_region_keeps_nothing(env) -> None:
+    radarr = _ten_film_radarr()
+
+    await _stored_then_revised(
+        env, radarr, _ten_film_chart(), _ten_film_chart(), region=lambda: "GB"
+    )
+
+    assert sorted(radarr.asked) == sorted(TEN_TITLES)
+
+
+async def test_a_film_settled_too_long_ago_is_searched_for_again(env) -> None:
+    """Past a week the answer is not taken on trust, and the search refreshes the rating."""
+    radarr = _ten_film_radarr()
+    pipeline, store = _build_pipeline(env, radarr, _config(), _ten_film_chart())
+    stored = await pipeline.run(trigger=RunTrigger.SCHEDULED, week="2026W30")
+    long_ago = (datetime.now(UTC) - IDENTITY_MAX_AGE - timedelta(hours=1)).isoformat()
+    aged = [row.model_copy(update={"confirmed_at": long_ago}) for row in stored.movies]
+    store.save(stored.model_copy(update={"movies": aged}))
+    radarr.asked.clear()
+    revising, _ = _build_pipeline(
+        env, radarr, _config(), _ten_film_chart(top_gross=9_500_000)
+    )
+
+    revised = await revising.run(trigger=RunTrigger.SCHEDULED, week="2026W30")
+
+    assert sorted(radarr.asked) == sorted(TEN_TITLES)
+    assert all(row.confirmed_at > long_ago for row in revised.movies)
+
+
+async def test_a_source_id_that_names_another_film_forces_a_search(env) -> None:
+    """Mojo's release page has since been read, and it names a different film from the one
+    stored for this row."""
+    settings, _ = env
+    radarr = _ten_film_radarr()
+    pipeline, _ = _build_pipeline(env, radarr, _config(), _ten_film_chart())
+    await pipeline.run(trigger=RunTrigger.SCHEDULED, week="2026W30")
+    cache = ReleaseIdCache(settings.cache_dir)
+    cache.put("/release/rl1/", "tt7654321")  # the stored film is tt1001
+    radarr.asked.clear()
+    revising, _ = _build_pipeline(
+        env, radarr, _config(), _ten_film_chart(top_gross=9_500_000), release_ids=cache
+    )
+
+    await revising.run(trigger=RunTrigger.SCHEDULED, week="2026W30")
+
+    assert "Film 1" in radarr.asked and len(radarr.asked) <= 2  # that row, by title and id
+
+
+async def test_a_guess_is_never_kept(env) -> None:
+    """Radarr returned something else for the title and the run took its first suggestion.
+    That is not an identity, however often the chart is fetched."""
+    radarr = _FlakyRadarr([], {"Film 1": [_lookup(4242, "Something Else", 2020, (), 5.0)]})
+    chart = [_released(1, "Film 1", gross=9_000_000)]
+
+    stored, _, _ = await _stored_then_revised(
+        env, radarr, chart, [_released(1, "Film 1", gross=9_500_000)]
+    )
+
+    assert stored.movies[0].detail == MATCHED_BY_GUESS
+    assert stored.movies[0].confirmed_by is None
+    assert radarr.asked == ["Film 1"]
+
+
+async def test_a_release_correction_holds_when_the_search_is_down(env) -> None:
+    """An admin said which film this release is. The search used to come first, so a Radarr
+    outage turned the corrected row into an error."""
+    settings, _ = env
+    corrections = CorrectionStore(settings.config_dir)
+    corrections.save("film 1", Correction(
+        tmdb_id=777, title="Film One (Director's Cut)", year=2026,
+        imdb_url="https://www.imdb.com/title/tt0000777/", release_path="/release/rl1/",
+    ))
+    radarr = _FlakyRadarr([], {})
+    radarr.down = {"Film 1"}
+    pipeline, _ = _build_pipeline(
+        env, radarr, _config(), [_released(1, "Film 1")], corrections=corrections
+    )
+
+    report = await pipeline.run(trigger=RunTrigger.SCHEDULED, week="2026W30")
+
+    assert report.movies[0].tmdb_id == 777
+    assert report.movies[0].action != MovieAction.ERROR
+
+
+async def test_a_corrected_row_already_stored_is_not_searched_for_again(env) -> None:
+    settings, _ = env
+    corrections = CorrectionStore(settings.config_dir)
+    corrections.save("film 1", Correction(
+        tmdb_id=777, title="Film One (Director's Cut)", year=2026,
+        imdb_url="https://www.imdb.com/title/tt0000777/", release_path="/release/rl1/",
+    ))
+    radarr = _FlakyRadarr([], {"Film 1": [_lookup(777, "Film 1", 2026, ("Drama",), 8.1)]})
+
+    stored, revised, _ = await _stored_then_revised(
+        env, radarr, [_released(1, "Film 1", gross=9_000_000)],
+        [_released(1, "Film 1", gross=9_500_000)], corrections=corrections,
+    )
+
+    assert stored.movies[0].confirmed_by == "correction"
+    assert radarr.asked == []
+    assert (revised.movies[0].tmdb_id, revised.movies[0].rating) == (777, 8.1)
+    assert revised.movies[0].title == "Film One (Director's Cut)"
+
+
+async def test_the_release_id_cache_is_read_once_for_a_run(env, monkeypatch) -> None:
+    """It was read from disk again for every row of the chart."""
+    settings, _ = env
+    cache = ReleaseIdCache(settings.cache_dir)
+    reads: list[int] = []
+    real = cache._load
+    monkeypatch.setattr(cache, "_load", lambda: reads.append(1) or real())
+    pipeline, _ = _build_pipeline(
+        env, _ten_film_radarr(), _config(), _ten_film_chart(), release_ids=cache
+    )
+
+    await pipeline.run(trigger=RunTrigger.SCHEDULED, week="2026W30")
+
+    assert len(reads) == 1
+
+
+# --- a run says where its time went and how much work it did ---
+
+
+def _last_audit_line(env) -> dict:  # noqa: ANN001
+    return json.loads(env[1]._path.read_text(encoding="utf-8").splitlines()[-1])
+
+
+async def test_a_run_records_its_work_counts_and_its_phase_times(env) -> None:
+    """Without these, a slow week on the real machine cannot be explained afterwards. The
+    counts are exact and are what this asserts. The times are only checked to be there:
+    how many milliseconds a phase took is this machine's business, not a test's."""
+    radarr = _ten_film_radarr()
+    radarr.down = {"Film 10"}
+    pipeline, _ = _build_pipeline(env, radarr, _config(), _ten_film_chart())
+    await pipeline.run(trigger=RunTrigger.SCHEDULED, week="2026W30")
+    first = _last_audit_line(env)
+    radarr.down.clear()
+    revising, _ = _build_pipeline(
+        env, radarr, _config(), _ten_film_chart(top_gross=9_500_000)
+    )
+    await revising.run(trigger=RunTrigger.SCHEDULED, week="2026W30")
+    revised = _last_audit_line(env)
+    await revising.run(trigger=RunTrigger.SCHEDULED, week="2026W30")
+    unchanged = _last_audit_line(env)
+
+    counts = ("searches", "reused", "row_failures", "history_reads")
+    assert {name: first[name] for name in counts} == {
+        "searches": 10, "reused": 0, "row_failures": 1, "history_reads": 1,
+    }
+    assert {name: revised[name] for name in counts} == {
+        "searches": 1, "reused": 9, "row_failures": 0, "history_reads": 1,
+    }
+    phases = ("admission_ms", "fetch_ms", "library_ms", "matching_ms", "commit_ms")
+    for line in (first, revised):
+        assert all(isinstance(line[phase], int) and line[phase] >= 0 for phase in phases)
+    assert unchanged["unchanged"] is True and unchanged["history_reads"] == 1
+    assert "compare_ms" in unchanged and "matching_ms" not in unchanged

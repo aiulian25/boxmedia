@@ -33,6 +33,16 @@
 {% if not ok %}
 <p class="banner-warn" role="alert">This run did not complete: {{ report.status }}{% if report.error %} — {{ report.error }}{% endif %}</p>
 {% endif %}
+{% if report.source_note %}
+<p class="banner-warn" role="status">{{ report.source_note }}</p>
+{% endif %}
+{% if titles_awaiting_retry %}
+<form method="post" action="{{ url_base }}/reports/{{ report.id }}/retry-titles" class="banner-warn" role="status">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  Report saved · {{ titles_awaiting_retry }} title{{ '' if titles_awaiting_retry == 1 else 's' }} awaiting retry: Radarr did not answer when {{ 'it was' if titles_awaiting_retry == 1 else 'they were' }} looked up.
+  <button type="submit" class="btn-secondary">Retry now</button>
+</form>
+{% endif %}
 
 {% if movies %}
 <div class="poster-grid">

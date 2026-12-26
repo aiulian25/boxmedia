@@ -306,7 +306,7 @@ async def test_saved_depth_reaches_the_scrape(harness: AppHarness, monkeypatch) 
 
     seen: dict[str, int] = {}
 
-    async def _capture(*, snapshot_dir, url, week, top_n, area):  # noqa: ANN001, ANN202
+    async def _capture(*, snapshot_dir, url, week, top_n, area, skipped):  # noqa: ANN001, ANN202
         seen["top_n"] = top_n
         seen["area"] = area
         raise ScrapeError("stop here — the depth is what's under test")

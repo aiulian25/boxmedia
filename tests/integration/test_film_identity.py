@@ -37,7 +37,7 @@ from app.services.reports import (
     RunStatus,
     RunTrigger,
 )
-from tests.conftest import AppHarness
+from tests.conftest import AppHarness, SessionlessRadarr
 
 WEEK = "2026W30"
 TITLE = "Nosferatu"
@@ -64,7 +64,7 @@ ORIGINAL = _film(TMDB_1922, 1922, IMDB_1922)
 REMAKE = _film(TMDB_2024, 2024, IMDB_2024)
 
 
-class _Radarr:
+class _Radarr(SessionlessRadarr):
     def __init__(self, answers: dict[str, list[RadarrLookupResult]], library=()) -> None:
         self.answers = answers
         self.library = list(library)

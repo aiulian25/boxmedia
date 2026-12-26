@@ -94,7 +94,7 @@ async def test_starting_with_nothing_to_do_is_refused() -> None:
     assert runner.start([]) is False
     assert runner.status() == {
         "running": False, "done": 0, "failed": 0, "deferred": 0, "total": 0,
-        "current_week": None,
+        "current_week": None, "pausing": False,
     }
 
 
@@ -138,7 +138,7 @@ async def test_progress_is_readable_while_it_runs() -> None:
     await runner._task
     assert runner.status() == {
         "running": False, "done": 2, "failed": 0, "deferred": 0, "total": 2,
-        "current_week": None,
+        "current_week": None, "pausing": False,
     }
 
 
@@ -239,3 +239,29 @@ async def test_a_week_that_comes_good_forgets_its_attempts(tmp_path) -> None:  #
     await recovered._task
 
     assert ingestion.week_retries() == {}
+
+
+async def test_the_pause_between_weeks_is_reported_as_a_pause(monkeypatch) -> None:  # noqa: ANN001
+    """A twelve-week backfill spends three minutes waiting on purpose. The page used to say
+    only "backfilling", so the wait read as slow work."""
+    seen: list[tuple[str | None, bool]] = []
+    runner_holder: list[BackfillRunner] = []
+
+    async def _watch(_seconds: float) -> None:
+        seen.append(("pause", runner_holder[0].status()["pausing"]))
+
+    class _Watching(_RecordingPipeline):
+        async def run(self, *, trigger: str, week: str | None = None):  # noqa: ANN201
+            seen.append((week, runner_holder[0].status()["pausing"]))
+            return await super().run(trigger=trigger, week=week)
+
+    monkeypatch.setattr(backfill.asyncio, "sleep", _watch)
+    runner = BackfillRunner(_Watching())
+    runner_holder.append(runner)
+
+    assert runner.status()["pausing"] is False
+    runner.start(["2026W29", "2026W30"])
+    await runner._task
+
+    assert seen == [("2026W29", False), ("pause", True), ("2026W30", False)]
+    assert runner.status()["pausing"] is False

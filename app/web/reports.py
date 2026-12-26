@@ -17,6 +17,7 @@ from fastapi import APIRouter, Form, Request, status
 from fastapi.responses import RedirectResponse
 
 from app.core.audit import AuditAction
+from app.services.backfill import BACKFILL_DELAY_SECONDS, BACKFILL_JITTER_SECONDS
 from app.services.boxoffice import (
     CURRENT_WEEK,
     ChartScope,
@@ -43,7 +44,7 @@ from app.services.ingestion_state import (
 )
 from app.services.matcher import normalize_title
 from app.services.mediaserver import MediaServerSnapshot
-from app.services.pipeline import CARD_GENRES, PipelineBusyError
+from app.services.pipeline import CARD_GENRES, PipelineBusyError, awaiting_retry
 from app.services.radarr import RadarrClient, RadarrError, RadarrLookupResult, RadarrMovie
 from app.services.radarr_options import RadarrOptions
 from app.services.reports import (
@@ -56,6 +57,7 @@ from app.services.reports import (
     RunStatus,
     RunTrigger,
     imdb_url,
+    is_report_id,
 )
 from app.web.deps import (
     BANNER_ERROR,
@@ -66,7 +68,6 @@ from app.web.deps import (
     effective_defaults,
     format_timestamp,
     load_all_radarr_libraries,
-    load_all_radarr_options,
     load_all_radarr_queues,
     load_media_server_snapshot,
     load_radarr_library,
@@ -74,6 +75,7 @@ from app.web.deps import (
     optional_int,
     radarr_client_for,
     radarr_locations,
+    radarr_options_for_display,
     render,
     target_views,
 )
@@ -192,7 +194,9 @@ def _redirect_reports(request: Request, status_code: str = "") -> RedirectRespon
 
 def _redirect_detail(request: Request, report_id: str, status_code: str = "") -> RedirectResponse:
     url_base = request.app.state.settings.url_base
-    target = f"{REPORTS_PATH}/{report_id}" if report_id else REPORTS_PATH
+    # The id arrives in a form, and this is where it becomes a URL: anything that could not
+    # name a report goes to the list instead of into the path.
+    target = f"{REPORTS_PATH}/{report_id}" if is_report_id(report_id) else REPORTS_PATH
     suffix = f"?status={status_code}" if status_code else ""
     return RedirectResponse(
         url=f"{url_base}{target}{suffix}", status_code=status.HTTP_303_SEE_OTHER
@@ -511,6 +515,9 @@ async def reports_list(request: Request) -> object:
         # runner's status is in memory.
         missing=_missing_view(request.app.state.reports.missing_weeks(reports)),
         backfill=request.app.state.backfill.status(),
+        backfill_pause=(
+            f"{BACKFILL_DELAY_SECONDS:.0f}–{BACKFILL_DELAY_SECONDS + BACKFILL_JITTER_SECONDS:.0f}"
+        ),
         failed_weeks=_failed_weeks_view(request, reports),
         schedule=schedule,
         last_run_error=latest.error if last_run_failed else None,
@@ -804,14 +811,22 @@ async def search_reports(request: Request, q: str = "", fragment: int = 0) -> ob
     query = q.strip()[:MAX_QUERY_LENGTH]
     reports = request.app.state.reports.list_reports()
     matches = _search_matches(reports, query)
+    weeks_searched = len({report.week for report in reports if report.week != CURRENT_WEEK})
+    template = "_search_results.html" if fragment else "search_results.html"
+    if not matches:
+        # Nothing to decorate, so nothing is asked of any Radarr and no artwork is fetched.
+        return render(
+            request, template, active_nav=NAV_KEY, query=query, matches=matches,
+            weeks_searched=weeks_searched, targets=[], show_targets=False,
+        )
 
-    # The same three reads the weekly view makes, for the same reasons: which connections
-    # already hold each title, and what the Add menu should offer.
-    libraries, options_by_app, queues = await asyncio.gather(
+    # Which connections already hold each title, and their live download progress. The Add
+    # menu is drawn from the stored options (see `radarr_options_for_display`).
+    libraries, queues = await asyncio.gather(
         load_all_radarr_libraries(request),
-        load_all_radarr_options(request),
         load_all_radarr_queues(request),
     )
+    options_by_app = radarr_options_for_display(request)
     apps_by_id = {app.id: app for app in request.app.state.apps.list_apps()}
     for match in matches:
         match["locations"] = radarr_locations(
@@ -822,11 +837,11 @@ async def search_reports(request: Request, q: str = "", fragment: int = 0) -> ob
 
     return render(
         request,
-        "_search_results.html" if fragment else "search_results.html",
+        template,
         active_nav=NAV_KEY,
         query=query,
         matches=matches,
-        weeks_searched=len({report.week for report in reports if report.week != CURRENT_WEEK}),
+        weeks_searched=weeks_searched,
         targets=targets,
         show_targets=len(targets) > 1,
     )
@@ -840,13 +855,14 @@ async def report_detail(request: Request, report_id: str) -> object:
     except (FileNotFoundError, ValueError):
         return _redirect_reports(request)
 
-    # Every connection's library and options at once — the target menu needs each
-    # instance's own quality, and the badges need to know who already holds the film.
-    libraries, options_by_app, queues = await asyncio.gather(
+    # Every connection's library and live progress at once — the badges need to know who
+    # already holds the film. The target menu needs each instance's own quality, and draws
+    # it from the stored options (see `radarr_options_for_display`).
+    libraries, queues = await asyncio.gather(
         load_all_radarr_libraries(request),
-        load_all_radarr_options(request),
         load_all_radarr_queues(request),
     )
+    options_by_app = radarr_options_for_display(request)
     primary_id = request.app.state.apps.primary_id()
     library = libraries.get(primary_id) if primary_id else None
     options = options_by_app.get(primary_id) or RadarrOptions()
@@ -907,6 +923,7 @@ async def report_detail(request: Request, report_id: str) -> object:
         next_link=neighbours["next_link"],
         display_time=_display_time(report.run_at),
         ok=report.status == RunStatus.OK,
+        titles_awaiting_retry=len(awaiting_retry(report)),
         banner_kind=banner[0] if banner else None,
         banner_text=banner[1] if banner else None,
     )
@@ -933,24 +950,12 @@ async def run_now(
     # picker, which is why the check lives here and not only in the template.
     if resolved is not None and resolved > _last_finished_week(request):
         return _redirect_reports(request, WEEK_NOT_FINISHED_STATUS)
-    # When each stored report last ran, before this one. Getting the same report back
-    # with the same timestamp is precisely what "nothing had changed" means, and reading
-    # it here saves threading an outcome type through the scheduler and every caller of
-    # pipeline.run for the sake of one message.
-    #
-    # The id alone will not do. A week KEEPS its report id when it is fetched again — on
-    # purpose, so every link to it survives — so a re-fetch that found revised figures
-    # comes back under the same id and was being called "unchanged" over a page showing
-    # the new numbers.
-    run_at_before = {
-        stored.id: stored.run_at for stored in request.app.state.reports.list_reports()
-    }
     scheduler = request.app.state.scheduler
     try:
         if resolved is None and scheduler is not None:
-            report = await scheduler.run_now(admission_timeout=MANUAL_RUN_WAIT_SECONDS)
+            outcome = await scheduler.run_now(admission_timeout=MANUAL_RUN_WAIT_SECONDS)
         else:
-            report = await request.app.state.pipeline.run(
+            outcome = await request.app.state.pipeline.run_with_outcome(
                 trigger=RunTrigger.MANUAL,
                 week=resolved,
                 admission_timeout=MANUAL_RUN_WAIT_SECONDS,
@@ -961,13 +966,48 @@ async def run_now(
         # Nothing was stored, so there is no report to land on and no card to
         # clean up — the week stays free to be fetched once Mojo has it.
         return _redirect_reports(request, WEEK_NOT_PUBLISHED_STATUS)
-    # An unchanged run hands back the STORED report object, its old timestamp included;
-    # a run that recorded anything stamps a fresh `run_at`. A first sighting of a week is
-    # not in the map at all, so it is not unchanged either.
-    unchanged = run_at_before.get(report.id) == report.run_at
+    # The run says whether it wrote anything. A week KEEPS its report id when it is fetched
+    # again, on purpose, so every link to it survives: the id alone cannot tell a re-fetch
+    # that found revised figures from one that found nothing new.
+    #
     # Land on the report itself so the week's chart is what the user sees — the Box
     # Office dashboard is the library view and looks the same whatever week you run.
-    return _redirect_detail(request, report.id, "unchanged" if unchanged else "")
+    return _redirect_detail(
+        request, outcome.report.id, "" if outcome.changed else "unchanged"
+    )
+
+
+@router.post("/reports/{report_id}/retry-titles")
+async def retry_titles(request: Request, report_id: str) -> RedirectResponse:
+    """Ask Radarr again, now, about this report's titles whose lookup failed.
+
+    The same repair the schedule makes after a healthy check, without waiting for its
+    backoff. It looks titles up and nothing else: nothing is added to Radarr.
+    """
+    current_user(request)
+    try:
+        repaired = await request.app.state.pipeline.repair_rows(
+            [report_id], admission_timeout=MANUAL_RUN_WAIT_SECONDS
+        )
+    except PipelineBusyError:
+        return _redirect_detail(request, report_id, "retry_busy")
+    still_failing = {
+        retried_id: repair.still_failing > 0 for retried_id, repair in repaired.items()
+    }
+    request.app.state.ingestion.record_row_retries(
+        still_failing, retained=set(still_failing) | _reports_awaiting_retry(request),
+        now=datetime.now(UTC),
+    )
+    outcome = "titles_still_failing" if any(still_failing.values()) else "titles_retried"
+    return _redirect_detail(request, report_id, outcome)
+
+
+def _reports_awaiting_retry(request: Request) -> set[str]:
+    return {
+        report.id
+        for report in request.app.state.reports.list_reports()
+        if awaiting_retry(report)
+    }
 
 
 async def _lookup_candidates(request: Request, term: str) -> list[RadarrLookupResult]:

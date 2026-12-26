@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import ssl
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -282,6 +284,39 @@ class RadarrClient:
         self._api_key = api_key
         self._verify = verify
         self._timeout = timeout
+        self._in_session = False
+        self._session_client: httpx.AsyncClient | None = None
+
+    @asynccontextmanager
+    async def session(self) -> AsyncIterator[None]:
+        """Share one HTTP client between every call made inside the block.
+
+        A run reads the library and then looks up each charted title, and each call used to
+        build and tear down a client of its own: eleven for a ten-film chart. The client is
+        made by the first call that needs one, so a failure to build it is reported exactly
+        as it is for a single call, and it is closed on the way out however the block ends.
+        Outside a session nothing changes: one call, one client.
+        """
+        if self._in_session:
+            yield  # already inside one: the outer block owns the client
+            return
+        self._in_session = True
+        try:
+            yield
+        finally:
+            self._in_session = False
+            client, self._session_client = self._session_client, None
+            if client is not None:
+                await client.aclose()
+
+    async def _send(self, method: str, path: str, **kwargs: object) -> httpx.Response:
+        if not self._in_session:
+            async with self._client() as client:
+                return await client.request(method, path, **kwargs)
+        # No await between the check and the assignment, so overlapping lookups share one.
+        if self._session_client is None:
+            self._session_client = self._client()
+        return await self._session_client.request(method, path, **kwargs)
 
     def _httpx_verify(self) -> bool | ssl.SSLContext:
         # A CA-file path is turned into an SSLContext (httpx deprecates str paths).
@@ -299,8 +334,7 @@ class RadarrClient:
 
     async def _request(self, method: str, path: str, **kwargs: object) -> httpx.Response:
         try:
-            async with self._client() as client:
-                response = await client.request(method, path, **kwargs)
+            response = await self._send(method, path, **kwargs)
         except (httpx.ConnectError, OSError) as exc:
             # OSError covers ssl.SSLError and a misconfigured CA path (a directory or a
             # missing file) raised while building the SSL context — degrade to
@@ -595,9 +629,15 @@ LIBRARY_SNAPSHOT_SECONDS = 60.0
 class LibrarySnapshots:
     """Recent full-library reads, per connection, for the pages that decorate with them.
 
-    Deliberately NOT used by the weekly run: deciding whether a film is in the library is
-    that run's whole job, and it reads the library fresh. Only successful reads are kept —
-    a connection that failed is the backoff's business, not this cache's.
+    Deliberately NOT read by the weekly run: deciding whether a film is in the library is
+    that run's whole job, and it reads the library fresh. The run does hand that read over
+    afterwards, so the page it redirects to need not download the same list again. Only
+    successful reads are kept — a connection that failed is the backoff's business, not
+    this cache's.
+
+    A read takes time, and an Add, an edit or a restore can land while it is in flight.
+    `version` before the read and `put(..., since=...)` after it keep a read that began
+    before such a change from being published over it.
 
     Built once per app on `app.state`. `forget` is called from the sync Settings routes in
     FastAPI's threadpool; a single dict pop is atomic, so that needs no lock.
@@ -607,6 +647,9 @@ class LibrarySnapshots:
         self._ttl = ttl_seconds
         self._entries: dict[str, tuple[float, dict[int, RadarrMovie]]] = {}
         self._read_at: dict[str, float] = {}
+        # How many times each connection's read was dropped, and how many times all were.
+        self._forgotten: dict[str, int] = {}
+        self._cleared = 0
 
     def get(self, app_id: str) -> dict[int, RadarrMovie] | None:
         """A fresh copy of the last read, or None once it is older than the TTL.
@@ -619,9 +662,24 @@ class LibrarySnapshots:
             return None
         return dict(entry[1])
 
-    def put(self, app_id: str, library: dict[int, RadarrMovie]) -> None:
+    def version(self, app_id: str) -> tuple[int, int]:
+        """What to take before reading a library and hand back to `put` as `since`."""
+        return (self._cleared, self._forgotten.get(app_id, 0))
+
+    def put(
+        self,
+        app_id: str,
+        library: dict[int, RadarrMovie],
+        *,
+        since: tuple[int, int] | None = None,
+    ) -> bool:
+        """Keep a read. False, keeping nothing, when the connection was written to, edited
+        or restored after `since` was taken: the read may predate that change."""
+        if since is not None and since != self.version(app_id):
+            return False
         self._entries[app_id] = (time.monotonic(), dict(library))
         self._read_at[app_id] = time.time()
+        return True
 
     def last_read(self, app_id: str) -> tuple[dict[int, RadarrMovie], float] | None:
         """The last read and when it happened, however old. For a page that may not ask Radarr
@@ -632,7 +690,9 @@ class LibrarySnapshots:
     def forget(self, app_id: str) -> None:
         """Drop one connection's read — it was just written to, edited, or removed."""
         self._entries.pop(app_id, None)
+        self._forgotten[app_id] = self._forgotten.get(app_id, 0) + 1
 
     def clear(self) -> None:
         """Drop every read — a restore may have replaced every connection."""
         self._entries.clear()
+        self._cleared += 1

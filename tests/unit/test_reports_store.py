@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from app.services.boxoffice import ChartScope, previous_week_id
 from app.services.reports import (
     MAX_BACKFILL_WEEKS,
@@ -16,6 +18,7 @@ from app.services.reports import (
     ReportTotals,
     RunStatus,
     RunTrigger,
+    is_report_id,
 )
 
 
@@ -524,3 +527,101 @@ def test_the_offer_is_capped_and_takes_the_oldest_first(tmp_path: Path) -> None:
     assert len(offered) == MAX_BACKFILL_WEEKS == 12
     assert offered == [f"2026W{n:02d}" for n in range(2, 14)]
     assert offered == sorted(offered)
+
+
+@pytest.mark.parametrize(("value", "valid"), [
+    ("report-20261225-232408-5578", True),
+    ("report-20261225-232408-5578\n", False),  # `$` used to let a trailing newline through
+    ("../report-1", False),
+    ("report-1/x", False),
+    ("report-", False),
+    ("", False),
+])
+def test_what_counts_as_a_report_id(value: str, valid: bool) -> None:
+    assert is_report_id(value) is valid
+
+
+# --- one view of the history for a whole operation ---
+
+
+def _failed_week(report_id: str, week: str, run_at: str) -> Report:
+    return Report(
+        id=report_id, run_at=run_at, trigger=RunTrigger.SCHEDULED,
+        status=RunStatus.SCRAPE_FAILED, week=week, totals=ReportTotals(movies=0, matched=0),
+        error="no chart",
+    )
+
+
+def _count_history_reads(store: ReportsStore, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    reads: list[int] = []
+    real = store.list_reports
+
+    def counted() -> list[Report]:
+        reads.append(1)
+        return real()
+
+    monkeypatch.setattr(store, "list_reports", counted)
+    return reads
+
+
+def test_the_version_moves_with_every_change_and_only_then(tmp_path: Path) -> None:
+    """What lets a caller keep using a list it read: equal versions, same history."""
+    store = ReportsStore(tmp_path)
+    store.save(_ok_week("report-a", "2026W30", "2026-08-01T00:00:00+00:00"))
+    before = store.version()
+
+    assert store.list_reports() and store.version() == before  # reading changes nothing
+    store.save(_ok_week("report-b", "2026W31", "2026-08-08T00:00:00+00:00"))
+    after_save = store.version()
+    store.delete("report-b")
+
+    assert after_save != before
+    assert store.version() != after_save
+
+
+def test_a_store_with_no_history_has_no_version(tmp_path: Path) -> None:
+    assert ReportsStore(tmp_path / "never-written").version() is None
+
+
+def test_storing_a_week_from_a_view_leaves_what_two_scans_used_to(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Saving, dropping the week's older copy and applying retention, from the list the
+    caller already holds: at capacity, with a duplicate, a failure worth keeping and one
+    the history has moved past."""
+    store = ReportsStore(tmp_path)
+    for report in (
+        _ok_week("report-w28", "2026W28", "2026-07-18T00:00:00+00:00"),
+        _ok_week("report-w29", "2026W29", "2026-07-25T00:00:00+00:00"),
+        _ok_week("report-w30-old", "2026W30", "2026-08-01T00:00:00+00:00"),
+        _failed_week("report-w27-failed", "2026W27", "2026-07-11T00:00:00+00:00"),
+        _failed_week("report-w31-failed", "2026W31", "2026-08-08T00:00:00+00:00"),
+    ):
+        store.save(report)
+    history = store.list_reports()
+    reads = _count_history_reads(store, monkeypatch)
+    revised = _ok_week("report-w30-new", "2026W30", "2026-08-09T00:00:00+00:00")
+
+    view = store.store_week(revised, keep=2, history=history)
+
+    assert reads == []  # nothing was read again to do it
+    kept = {report.id for report in view}
+    assert kept == {"report-w29", "report-w30-new", "report-w31-failed"}
+    monkeypatch.undo()
+    assert [report.id for report in store.list_reports()] == [report.id for report in view]
+
+
+def test_an_unreadable_file_is_left_alone_by_a_store_from_a_view(tmp_path: Path) -> None:
+    """It is not in any view, so nothing computed from one can delete the evidence."""
+    store = ReportsStore(tmp_path)
+    store.save(_ok_week("report-w29", "2026W29", "2026-07-25T00:00:00+00:00"))
+    broken = tmp_path / "report-broken.json"
+    broken.write_text("{ not json", encoding="utf-8")
+
+    store.store_week(
+        _ok_week("report-w30", "2026W30", "2026-08-01T00:00:00+00:00"),
+        keep=1, history=store.list_reports(),
+    )
+
+    assert broken.exists()
+    assert [report.id for report in store.list_reports()] == ["report-w30"]

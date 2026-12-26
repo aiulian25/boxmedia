@@ -38,7 +38,13 @@ MAX_BACKFILL_WEEKS = 12
 IMDB_TITLE_URL = "https://www.imdb.com/title/{imdb_id}/"
 YOUTUBE_WATCH_URL = "https://www.youtube.com/watch?v={video_id}"
 WIKI_SEARCH_URL = "https://en.wikipedia.org/wiki/Special:Search?search={query}"
-_REPORT_ID_RE = re.compile(r"^report-[0-9A-Za-z\-]+$")
+_REPORT_ID_RE = re.compile(r"report-[0-9A-Za-z\-]+")
+
+
+def is_report_id(value: str) -> bool:
+    """Whether `value` could name a stored report. The one rule for it: the store builds a
+    file path from an id and the pages build a URL from one, and both take ids from forms."""
+    return _REPORT_ID_RE.fullmatch(value) is not None
 
 
 class MovieStatus:
@@ -63,6 +69,10 @@ MATCHED_BY_GUESS = "matched_by_guess"
 # from the above because it can be wrong while looking right: the namesake it picked may be
 # one the library holds, so unlike a first suggestion it still needs saying on an owned card.
 MATCHED_AMBIGUOUS = "matched_ambiguous"
+# How a row's film was settled (MovieResult.confirmed_by).
+CONFIRMED_BY_TITLE = "title"  # one film with exactly this title, and nothing contradicting it
+CONFIRMED_BY_IMDB = "imdb"  # the source's own IMDb id for this release named it
+CONFIRMED_BY_CORRECTION = "correction"  # an admin chose it
 
 
 class RunStatus:
@@ -123,6 +133,12 @@ class MovieResult(BaseModel):
     imdb_url: str | None = None
     wiki_url: str | None = None
     detail: str | None = None
+    # How this row's film was settled, and when: one of the CONFIRMED_BY values, with an ISO
+    # timestamp. Set only for an answer that is not a guess. A later fetch of the same week
+    # uses it to keep the film without searching again, while it is recent. Additive with
+    # defaults, as above: a row written before these existed has neither and is searched.
+    confirmed_by: str | None = None
+    confirmed_at: str | None = None
 
 
 def wiki_url(title: str) -> str:
@@ -169,6 +185,9 @@ class Report(BaseModel):
     currency: str = "$"
     movies: list[MovieResult] = Field(default_factory=list)
     error: str | None = None
+    # Set when the current check showed this week because a NEWER week's chart was there
+    # and could not be read. Additive with a default, like the two above.
+    source_note: str | None = None
 
     @property
     def chart_scope(self) -> ChartScope:
@@ -215,7 +234,7 @@ class ReportsStore:
         self._warned_unreadable: set[str] = set()
 
     def _path(self, report_id: str) -> Path:
-        if not _REPORT_ID_RE.match(report_id):
+        if not is_report_id(report_id):
             raise ValueError(f"invalid report id: {report_id!r}")
         return self._dir / f"{report_id}{REPORT_FILENAME_SUFFIX}"
 
@@ -262,6 +281,31 @@ class ReportsStore:
         self._warned_unreadable.add(name)
         print(f"skipping unreadable report {name}: {exc}", flush=True)
 
+    def version(self) -> tuple[int, int] | None:
+        """A cheap answer to "has the stored history changed?", for a caller holding a view.
+
+        Every write here is a rename into this directory, a delete or, on a restore, a new
+        directory altogether. Each of them changes what this returns, so two equal answers
+        mean the list read between them is still the history. None while nothing is stored.
+        """
+        try:
+            status = self._dir.stat()
+        except FileNotFoundError:
+            return None
+        return (status.st_ino, status.st_mtime_ns)
+
+    def store_week(self, report: Report, *, keep: int, history: list[Report]) -> list[Report]:
+        """`replace_week` and `prune` in one pass over a history the caller already read.
+
+        Each of those scans the whole directory, and a run had scanned it three times before
+        it got here. `history` must be current (see `version`). Returns the history as it now
+        stands, newest run first, so the caller need not read it back either.
+        """
+        self.save(report)
+        view = [report, *(held for held in history if held.id != report.id)]
+        view.sort(key=lambda held: held.run_at, reverse=True)
+        return self._without_expired(self._without_duplicate_weeks(view), keep)
+
     def replace_week(self, report: Report) -> None:
         """Store a completed week's report as THE report for that week.
 
@@ -280,25 +324,32 @@ class ReportsStore:
         not a chart, so it neither replaces a week's data nor is replaced by it; deleting
         one would hide that a run failed.
         """
-        seen: set[str] = set()
-        removed = 0
-        for report in self.list_reports():  # newest run first, so the keeper comes first
-            if report.status != RunStatus.OK:
-                continue
-            if report.week in seen:
-                self.delete(report.id)
-                removed += 1
-                continue
-            seen.add(report.week)
-        return removed
+        reports = self.list_reports()
+        return len(reports) - len(self._without_duplicate_weeks(reports))
 
-    def latest_for_week(self, week: str) -> Report | None:
+    def _without_duplicate_weeks(self, reports: list[Report]) -> list[Report]:
+        """`reports`, newest run first, less every completed report an earlier one in the
+        list already covers. Those are deleted."""
+        seen: set[str] = set()
+        kept: list[Report] = []
+        for report in reports:  # newest run first, so the keeper comes first
+            is_duplicate = report.status == RunStatus.OK and report.week in seen
+            if is_duplicate:
+                self.delete(report.id)
+                continue
+            if report.status == RunStatus.OK:
+                seen.add(report.week)
+            kept.append(report)
+        return kept
+
+    def latest_for_week(self, week: str, reports: list[Report] | None = None) -> Report | None:
         """The freshest completed report for one week, or None if there is not one.
 
         Only OK runs count: a week whose last attempt failed has nothing worth comparing
-        against, and must not stop the next attempt from writing a report.
+        against, and must not stop the next attempt from writing a report. `reports` is a
+        history already read, newest run first, for a caller asking more than one question.
         """
-        for report in self.list_reports():  # newest run first
+        for report in reports if reports is not None else self.list_reports():
             if report.week == week and report.status == RunStatus.OK:
                 return report
         return None
@@ -504,7 +555,7 @@ class ReportsStore:
     def delete(self, report_id: str) -> bool:
         """Remove one report. True if it was there, False if it already wasn't.
 
-        Still raises ValueError for an id that fails `_REPORT_ID_RE` — that check is what
+        Still raises ValueError for an id that fails `is_report_id` — that check is what
         keeps a crafted id from naming a path outside the history directory, so it stays
         a hard failure rather than a quiet False.
         """
@@ -513,7 +564,7 @@ class ReportsStore:
         path.unlink(missing_ok=True)
         return existed
 
-    def prune(self, keep: int = MAX_REPORTS) -> None:
+    def prune(self, keep: int = MAX_REPORTS, reports: list[Report] | None = None) -> None:
         """Keep the newest `keep` WEEKS of charts, and only the failures still worth showing.
 
         By week, never by when a report was written. A re-run or a backfilled week is written
@@ -524,8 +575,13 @@ class ReportsStore:
         A failure never takes a week's place. Each label keeps its latest failure only, and a
         week's failure goes once the history has moved past that week. Counted against
         retention, an outage that wrote one failure per check deleted a real week each time.
+
+        `reports` is a current history already read, newest run first, to save reading it again.
         """
-        reports = self.list_reports()  # newest run first, so the first per label is freshest
+        self._without_expired(reports if reports is not None else self.list_reports(), keep)
+
+    def _without_expired(self, reports: list[Report], keep: int) -> list[Report]:
+        """`reports`, newest run first, less what retention drops. Those are deleted."""
         charts = _freshest_per_week([report for report in reports if report.status == RunStatus.OK])
         failures = _freshest_per_week(
             [report for report in reports if report.status != RunStatus.OK]
@@ -542,6 +598,7 @@ class ReportsStore:
         for report in reports:
             if report.id not in kept_ids:
                 self.delete(report.id)
+        return [report for report in reports if report.id in kept_ids]
 
     def latest(self) -> Report | None:
         reports = self.list_reports()

@@ -55,6 +55,11 @@ class ReleaseIdCache:
             if isinstance(path, str) and isinstance(value, str)
         }
 
+    def all(self) -> dict[str, str]:
+        """Every remembered id, in one read: for a run, which used to read the file again
+        for each row of the chart."""
+        return self._load()
+
     def get(self, release_path: str | None) -> str | None:
         """The remembered id for a path, or None when it has never been resolved."""
         if release_path is None:

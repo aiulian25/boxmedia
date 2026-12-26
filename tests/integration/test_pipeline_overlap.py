@@ -27,7 +27,7 @@ from app.services.radarr import RadarrLookupResult, RadarrMovie
 from app.services.reports import MATCHED_BY_GUESS, ReportsStore, RunTrigger
 from app.services.scheduler import BoxMediaScheduler
 from app.web.reports import RUN_BUSY_MESSAGE, RUN_BUSY_STATUS
-from tests.conftest import AppHarness
+from tests.conftest import AppHarness, SessionlessRadarr
 
 WEEK = "2026W30"
 TITLE = "Neon Rain"
@@ -43,7 +43,7 @@ OVERLAP_WINDOW_SECONDS = 0.05
 CORRECTION = Correction(tmdb_id=CORRECTED_TMDB, title="Neon Rain (2026)", year=2026)
 
 
-class _HeldRadarr:
+class _HeldRadarr(SessionlessRadarr):
     """Holds the first lookup until told, so a test decides what happens during a run."""
 
     def __init__(self) -> None:
@@ -289,7 +289,7 @@ def test_a_busy_manual_run_says_so_and_changes_nothing(
     async def busy(**_: object) -> None:
         raise PipelineBusyError("still running")
 
-    monkeypatch.setattr(harness.client.app.state.pipeline, "run", busy)
+    monkeypatch.setattr(harness.client.app.state.pipeline, "run_with_outcome", busy)
     before = harness.client.app.state.reports.list_reports()
 
     response = harness.client.post("/run", data={"week": ""}, follow_redirects=False)

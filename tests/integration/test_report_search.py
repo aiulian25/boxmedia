@@ -15,7 +15,7 @@ from app.services.reports import (
     RunTrigger,
 )
 from app.web.reports import MAX_QUERY_LENGTH, MAX_SEARCH_RESULTS, SEARCH_PATH
-from tests.conftest import AppHarness
+from tests.conftest import AppHarness, store_radarr_options
 
 RADARR_URL = "http://radarr.local:7878"
 API = f"{RADARR_URL}/api/v3"
@@ -364,3 +364,55 @@ def _chip_labels(page: str) -> list[str]:
         chunk.partition(">")[2].split("</a>")[0].strip()
         for chunk in page.split('class="week-chip" href')[1:]
     ]
+
+
+def _mock_every_radarr_read() -> dict[str, respx.Route]:
+    return {
+        "library": respx.get(f"{API}/movie").mock(return_value=httpx.Response(200, json=[])),
+        "queue": respx.get(f"{API}/queue").mock(
+            return_value=httpx.Response(200, json={"records": []})
+        ),
+        "profiles": respx.get(f"{API}/qualityprofile").mock(
+            return_value=httpx.Response(200, json=[{"id": 4, "name": "HD-1080p"}])
+        ),
+        "folders": respx.get(f"{API}/rootfolder").mock(
+            return_value=httpx.Response(200, json=[{"path": "/movies"}])
+        ),
+    }
+
+
+@respx.mock
+def test_a_search_that_finds_nothing_asks_radarr_nothing(harness: AppHarness) -> None:
+    """There is nothing to decorate, yet it used to download every library, ask every Radarr
+    for its options and its queue, and prepare artwork, to draw an empty page."""
+    harness.activate()
+    harness.client.app.state.apps.add(name="Radarr", url=RADARR_URL, api_key=KEY)
+    _seed_three_weeks(harness)
+    routes = _mock_every_radarr_read()
+
+    page = harness.client.get(SEARCH_PATH, params={"q": "no such film"})
+    fragment = harness.client.get(SEARCH_PATH, params={"q": "no such film", "fragment": 1})
+
+    assert page.status_code == fragment.status_code == 200
+    assert "no such film" in page.text and "no such film" in fragment.text
+    assert "3 weeks" in page.text and "3 weeks" in fragment.text
+    assert {name: route.call_count for name, route in routes.items()} == {
+        "library": 0, "queue": 0, "profiles": 0, "folders": 0,
+    }
+
+
+@respx.mock
+def test_a_search_with_results_draws_its_menu_from_stored_options(harness: AppHarness) -> None:
+    """Which box holds the film is still asked live. The Add menu's quality and folder are
+    not: they are on disk from the last time they were read."""
+    harness.activate()
+    stored = harness.client.app.state.apps.add(name="Radarr", url=RADARR_URL, api_key=KEY)
+    store_radarr_options(harness, stored.id, {4: "HD-1080p"}, ["/movies"])
+    _seed_three_weeks(harness)
+    routes = _mock_every_radarr_read()
+
+    page = harness.client.get(SEARCH_PATH, params={"q": "spider"}).text
+
+    assert "Spider-Man: Brand New Day" in page
+    assert routes["library"].call_count == 1
+    assert routes["profiles"].call_count == routes["folders"].call_count == 0

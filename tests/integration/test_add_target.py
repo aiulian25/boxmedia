@@ -21,7 +21,7 @@ from app.services.reports import (
     RunStatus,
     RunTrigger,
 )
-from tests.conftest import AppHarness
+from tests.conftest import AppHarness, store_radarr_options
 from tests.integration.conftest import queue_records
 
 LOCAL_URL = "http://local.radarr:7878"
@@ -72,6 +72,8 @@ def _two_instances(harness: AppHarness) -> tuple[str, str]:
         return_value=httpx.Response(200, json=[{"path": "/mnt/4k"}]))
     harness.client.app.state.apps.set_defaults(
         remote.id, quality_profile_id=4, root_folder="/mnt/4k")
+    store_radarr_options(harness, local.id, {4: "HD-1080p"}, ["/movies"])
+    store_radarr_options(harness, remote.id, {4: "Ultra-HD"}, ["/mnt/4k"])
     return local.id, remote.id
 
 
@@ -563,7 +565,9 @@ def test_a_blip_does_not_grey_out_a_configured_connection(harness: AppHarness) -
     "Pick a quality & folder in Settings" on a connection that already had both."""
     harness.activate()
     _seed(harness)
-    _two_instances(harness)
+    local_id, _ = _two_instances(harness)
+    # "Main" has nothing on disk either: its options were never read.
+    harness.client.app.state.radarr_options.forget(local_id)
     # Both boxes answer the library; neither answers the options fetch.
     for api in (LOCAL_API, REMOTE_API):
         respx.get(f"{api}/qualityprofile").mock(return_value=httpx.Response(500))

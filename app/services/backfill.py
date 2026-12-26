@@ -55,6 +55,7 @@ class BackfillRunner:
         self._failed = 0
         self._deferred = 0
         self._current: str | None = None
+        self._pausing = False
 
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
@@ -68,6 +69,9 @@ class BackfillRunner:
             "deferred": self._deferred,
             "total": len(self._weeks),
             "current_week": self._current,
+            # Waiting on purpose, between two weeks, and not working: a page that only said
+            # "backfilling" made the deliberate pause look like a slow fetch.
+            "pausing": self.running() and self._pausing,
         }
 
     def start(self, weeks: list[str]) -> bool:
@@ -97,13 +101,21 @@ class BackfillRunner:
                 self._current = week
                 await self._fetch(week)
                 if index < len(self._weeks) - 1:
-                    await asyncio.sleep(
-                        BACKFILL_DELAY_SECONDS + random.uniform(0, BACKFILL_JITTER_SECONDS)  # noqa: S311
-                    )
+                    await self._pause_between_weeks()
         finally:
             # Whatever happened — finished, cancelled at shutdown, or a bug — the page must
             # not go on claiming a week is in flight.
             self._current = None
+            self._pausing = False
+
+    async def _pause_between_weeks(self) -> None:
+        self._pausing = True
+        try:
+            await asyncio.sleep(
+                BACKFILL_DELAY_SECONDS + random.uniform(0, BACKFILL_JITTER_SECONDS)  # noqa: S311
+            )
+        finally:
+            self._pausing = False
 
     async def _fetch(self, week: str) -> None:
         """One week through the ordinary pipeline, so everything it does still applies.

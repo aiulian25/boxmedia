@@ -30,11 +30,12 @@ from app.services.scheduler import (
     _jitter_for,
 )
 from app.services.sonarr import SonarrError
+from tests.conftest import ReportOnlyPipeline
 
 WEEKLY_HOURS = 168
 
 
-class StubPipeline:
+class StubPipeline(ReportOnlyPipeline):
     def __init__(self) -> None:
         self.triggers: list[str] = []
 
@@ -49,9 +50,9 @@ class StubPipeline:
 async def test_run_now_triggers_manual() -> None:
     pipeline = StubPipeline()
     scheduler = BoxMediaScheduler(pipeline, interval_hours=WEEKLY_HOURS)
-    report = await scheduler.run_now()
+    outcome = await scheduler.run_now()
     assert pipeline.triggers == ["manual"]
-    assert report.trigger == "manual"
+    assert outcome.report.trigger == "manual"
 
 
 async def test_scheduled_run_triggers_scheduled() -> None:
@@ -492,7 +493,7 @@ class _RecordingBackfill:
         return True
 
 
-class _FailingPipeline:
+class _FailingPipeline(ReportOnlyPipeline):
     async def run(self, *, trigger: str) -> Report:
         return Report(
             id="report-stub-failed", run_at="2026-10-02T00:00:00+00:00", trigger=trigger,

@@ -57,3 +57,28 @@ async def test_shutdown_cancels_what_is_still_running() -> None:
 
     assert background.start("posters", forever) is True  # the cancelled one is done
     background.cancel_all()
+
+
+async def test_a_page_can_tell_work_under_way_from_work_that_is_over() -> None:
+    """What lets a page say "refreshing" only while that is true: a refresh that failed is
+    over, and what the page then says about its data is a different sentence."""
+    flight = SingleFlight()
+    release = asyncio.Event()
+
+    async def held() -> None:
+        await release.wait()
+
+    async def fails() -> None:
+        raise RuntimeError("the provider did not answer")
+
+    assert flight.is_running("refresh") is False  # never started
+    flight.start("refresh", held)
+    assert flight.is_running("refresh") is True
+    assert flight.is_running("something-else") is False
+    release.set()
+    await flight.idle()
+    assert flight.is_running("refresh") is False
+
+    flight.start("refresh", fails)
+    await flight.idle()
+    assert flight.is_running("refresh") is False

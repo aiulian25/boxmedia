@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -21,10 +23,44 @@ from app.core.audit import AuditLog
 from app.core.config import Settings
 from app.core.sessions import COOKIE_NAME
 from app.main import create_app
+from app.services.pipeline import RunOutcome
+from app.services.radarr_options import QualityProfile, RadarrOptions
 from app.services.users import UserStore
 
 SESSION_SECRET = "test-secret-" + "x" * 32
 ACTIVE_PASSWORD = "activated9password"
+
+
+class SessionlessRadarr:
+    """What a Radarr stand-in inherits so the pipeline can open its session on it. The real
+    client shares one HTTP client inside the block; a stand-in has none to share."""
+
+    @asynccontextmanager
+    async def session(self) -> AsyncIterator[None]:
+        yield
+
+
+class ReportOnlyPipeline:
+    """What a pipeline stand-in inherits when all it has is a `run` that returns a report.
+
+    The scheduler asks a run what it came to. A stand-in's report says it the way a real
+    one's used to: stamped after the call began means this run wrote it.
+    """
+
+    async def run_with_outcome(self, **kwargs: object) -> RunOutcome:
+        started = datetime.now(UTC)
+        report = await self.run(**kwargs)
+        return RunOutcome(report, changed=_stamped_since(report, started))
+
+    async def repair_rows(self, report_ids: list[str], **_: object) -> dict[str, object]:
+        return {}  # a stand-in looks nothing up, so it has nothing to look up again
+
+
+def _stamped_since(report: object, started: datetime) -> bool:
+    try:
+        return datetime.fromisoformat(report.run_at) >= started
+    except (AttributeError, TypeError, ValueError):
+        return False
 
 
 class CsrfClient(TestClient):
@@ -76,6 +112,42 @@ class AppHarness:
             follow_redirects=False,
         )
         return ACTIVE_PASSWORD
+
+
+def store_radarr_options(
+    harness: AppHarness, app_id: str, profiles: dict[int, str], root_folders: list[str]
+) -> None:
+    """What a visit to Settings leaves behind for a connection: its options on disk, just
+    read. The weekly view and the search results draw their menus from this and do not ask
+    the server themselves."""
+    cache = harness.client.app.state.radarr_options
+    cache.save(
+        app_id,
+        RadarrOptions(
+            profiles=[QualityProfile(id=number, name=name) for number, name in profiles.items()],
+            root_folders=root_folders,
+        ),
+    )
+    cache.note_refreshed()
+
+
+def open_once_refreshed(harness: AppHarness, path: str) -> str:
+    """A page as it reads once its stale data has been refreshed.
+
+    The first view shows what was cached and starts the refresh behind the response. This
+    finishes that refresh, as the server would a moment later (TestClient tears its event
+    loop down with each request, so work started there does not reliably complete), and
+    opens the page again.
+    """
+    harness.client.get(path)
+    refresher = harness.client.app.state.refresher
+    # What each page refreshes behind itself: the Library its Sonarr snapshots, the
+    # Calendar its merged week.
+    refresh = refresher.calendar if path.startswith("/calendar") else (
+        refresher.stale_series_libraries
+    )
+    asyncio.run(refresh())
+    return harness.client.get(path).text
 
 
 def fetch_queued_posters(harness: AppHarness) -> None:

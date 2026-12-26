@@ -82,7 +82,7 @@
 {% endif %}
 {% if backfill.running %}
 <p class="banner banner-progress" role="status">
-  Backfilling{% if backfill.current_week %} week {{ backfill.current_week }}{% endif %} — {{ backfill.done }} of {{ backfill.total }} fetched{% if backfill.failed %}, {{ backfill.failed }} failed{% endif %}{% if backfill.deferred %}, {{ backfill.deferred }} not published yet{% endif %}. Refresh to see new weeks.
+  Backfilling{% if backfill.current_week and not backfill.pausing %} week {{ backfill.current_week }}{% endif %} — {{ backfill.done }} of {{ backfill.total }} fetched{% if backfill.failed %}, {{ backfill.failed }} failed{% endif %}{% if backfill.deferred %}, {{ backfill.deferred }} not published yet{% endif %}.{% if backfill.pausing %} Pausing {{ backfill_pause }} seconds before the next week, on purpose, to go easy on Box Office Mojo.{% endif %} Refresh to see new weeks.
 </p>
 {% elif missing %}
 <div class="backfill-offer">

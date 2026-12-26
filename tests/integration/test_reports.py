@@ -31,9 +31,18 @@ from app.services.reports import (
 )
 from app.services.scheduler import BoxMediaScheduler
 from app.web import reports as report_routes
-from app.web.deps import format_timestamp
+from app.web.deps import (
+    RADARR_OPTIONS_MAX_AGE_SECONDS,
+    RADARR_OPTIONS_REFRESH_KEY,
+    format_timestamp,
+)
 from app.web.reports import NEVER_RAN, WEEK_NOT_FINISHED_STATUS
-from tests.conftest import AppHarness, fetch_queued_posters
+from tests.conftest import (
+    AppHarness,
+    SessionlessRadarr,
+    fetch_queued_posters,
+    store_radarr_options,
+)
 
 STEP12_URL = "http://step12.radarr:7878"
 STEP12_API = f"{STEP12_URL}/api/v3"
@@ -166,7 +175,7 @@ def test_report_detail_caches_posters(harness: AppHarness) -> None:
     # poster_local so it renders a local <img>. No Radarr app is configured, so only the
     # poster URL is fetched.
     harness.activate()
-    poster_url = "http://img.local/MediaCover/1/poster.jpg"
+    poster_url = "https://image.tmdb.org/t/p/w500/poster.jpg"
     respx.get(poster_url).mock(return_value=httpx.Response(200, content=b"\xff\xd8\xff jpg"))
     movie = MovieResult(
         rank=1, title="Neon Rain", normalized_title="neon rain", gross_amount=45_000_000,
@@ -190,7 +199,7 @@ def test_report_detail_caches_posters(harness: AppHarness) -> None:
     assert "/posters/" in page.text
 
 
-class _NonAddingRadarr:
+class _NonAddingRadarr(SessionlessRadarr):
     """Records any add attempt so the test can prove a run never makes one."""
 
     def __init__(self) -> None:
@@ -375,7 +384,10 @@ def test_upgrade_summary_shows_and_preselects_the_current_profile(harness: AppHa
         return_value=httpx.Response(200, json=[{"path": "/movies"}])
     )
     harness.activate()
-    harness.client.app.state.apps.add(name="Radarr", url=FIX_RADARR_URL, api_key=RADARR_KEY)
+    stored = harness.client.app.state.apps.add(
+        name="Radarr", url=FIX_RADARR_URL, api_key=RADARR_KEY
+    )
+    store_radarr_options(harness, stored.id, {4: "HD-1080p", 5: "Ultra-HD"}, ["/movies"])
     _save(harness, Report(
         id=report_id, run_at="2026-08-14T12:00:00+00:00", trigger=RunTrigger.MANUAL,
         status=RunStatus.OK, totals=ReportTotals(movies=1, matched=1),
@@ -407,7 +419,10 @@ def test_upgrade_flow_unchanged_without_a_profile_id(harness: AppHarness) -> Non
         return_value=httpx.Response(200, json=[{"path": "/movies"}])
     )
     harness.activate()
-    harness.client.app.state.apps.add(name="Radarr", url=FIX_RADARR_URL, api_key=RADARR_KEY)
+    stored = harness.client.app.state.apps.add(
+        name="Radarr", url=FIX_RADARR_URL, api_key=RADARR_KEY
+    )
+    store_radarr_options(harness, stored.id, {4: "HD-1080p", 5: "Ultra-HD"}, ["/movies"])
     harness.client.post(
         "/settings/filters",
         data={"quality_profile_id": "4", "default_root_folder": "/movies",
@@ -2071,7 +2086,9 @@ def test_a_week_mojo_has_not_published_is_refused_and_nothing_is_stored(
     async def not_out_yet(**_kwargs: object) -> object:
         raise WeekNotPublishedError("Box Office Mojo has not published week 2026W39 yet")
 
-    monkeypatch.setattr(harness.client.app.state.pipeline, "run", not_out_yet)
+    monkeypatch.setattr(
+        harness.client.app.state.pipeline, "run_with_outcome", not_out_yet
+    )
     before = len(harness.client.app.state.reports.list_reports())
 
     # A Monday: under the old Monday-to-Sunday reading this asked for week 40.
@@ -2181,3 +2198,239 @@ def test_each_badge_uses_a_dot_the_stylesheet_has(
 
     assert f'class="dot {dot}"' in page
 
+
+
+# --- opening the result of a run ---
+
+
+def _mock_radarr_reads() -> dict[str, respx.Route]:
+    return {
+        "library": respx.get(f"{FIX_API}/movie").mock(return_value=httpx.Response(200, json=[])),
+        "lookup": respx.get(f"{FIX_API}/movie/lookup").mock(
+            return_value=httpx.Response(200, json=[])
+        ),
+        "queue": respx.get(f"{FIX_API}/queue").mock(
+            return_value=httpx.Response(200, json={"records": []})
+        ),
+        "profiles": respx.get(f"{FIX_API}/qualityprofile").mock(
+            return_value=httpx.Response(200, json=[{"id": 4, "name": "HD-1080p"}])
+        ),
+        "folders": respx.get(f"{FIX_API}/rootfolder").mock(
+            return_value=httpx.Response(200, json=[{"path": "/movies"}])
+        ),
+    }
+
+
+def _run_one_film_chart(harness: AppHarness) -> Report:
+    async def one_film(week: str | None = None) -> tuple[str, list[BoxOfficeEntry]]:
+        return "2026W31", [BoxOfficeEntry(rank=1, title="Neon Rain", gross_amount=5_000_000,
+                                          gross_display="$5.0M", weeks_in_release=1)]
+
+    pipeline = harness.client.app.state.pipeline
+    pipeline._fetch_chart = one_film
+    return asyncio.run(pipeline.run(trigger=RunTrigger.MANUAL))
+
+
+@respx.mock
+def test_the_report_a_run_leads_to_does_not_download_the_library_again(
+    harness: AppHarness,
+) -> None:
+    """The run read the whole library a moment ago. The page it redirects to used to read it
+    again, and ask for the profiles and folders as well."""
+    harness.activate()
+    stored = harness.client.app.state.apps.add(
+        name="Radarr", url=FIX_RADARR_URL, api_key=RADARR_KEY
+    )
+    store_radarr_options(harness, stored.id, {4: "HD-1080p"}, ["/movies"])
+    routes = _mock_radarr_reads()
+
+    report = _run_one_film_chart(harness)
+    page = harness.client.get(f"/reports/{report.id}")
+
+    assert page.status_code == 200 and "Neon Rain" in page.text
+    assert routes["library"].call_count == 1  # the run's own read, and no second one
+    assert routes["profiles"].call_count == routes["folders"].call_count == 0
+
+
+@respx.mock
+def test_a_report_opened_cold_reads_the_library_itself(harness: AppHarness) -> None:
+    """Nothing was handed over, or it is more than a minute old: the page asks, as before."""
+    harness.activate()
+    stored = harness.client.app.state.apps.add(
+        name="Radarr", url=FIX_RADARR_URL, api_key=RADARR_KEY
+    )
+    store_radarr_options(harness, stored.id, {4: "HD-1080p"}, ["/movies"])
+    routes = _mock_radarr_reads()
+    report = _run_one_film_chart(harness)
+    harness.client.app.state.radarr_library_snapshots.clear()
+
+    harness.client.get(f"/reports/{report.id}")
+
+    assert routes["library"].call_count == 2
+
+
+@respx.mock
+def test_a_report_with_no_stored_options_renders_and_asks_for_them_behind_the_page(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A connection whose options were never read shows as not ready, which is true, and
+    one refresh is started for after the response."""
+    harness.activate()
+    harness.client.app.state.apps.add(name="Radarr", url=FIX_RADARR_URL, api_key=RADARR_KEY)
+    routes = _mock_radarr_reads()
+    report = _run_one_film_chart(harness)
+    started: list[str] = []
+    monkeypatch.setattr(
+        harness.client.app.state.background, "start",
+        lambda key, work: started.append(key) or True,
+    )
+
+    page = harness.client.get(f"/reports/{report.id}")
+
+    assert page.status_code == 200 and "Neon Rain" in page.text
+    assert routes["profiles"].call_count == routes["folders"].call_count == 0
+    assert RADARR_OPTIONS_REFRESH_KEY in started
+
+
+@respx.mock
+def test_stored_options_are_refreshed_behind_the_page_only_once_they_are_old(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness.activate()
+    stored = harness.client.app.state.apps.add(
+        name="Radarr", url=FIX_RADARR_URL, api_key=RADARR_KEY
+    )
+    store_radarr_options(harness, stored.id, {4: "HD-1080p"}, ["/movies"])
+    _mock_radarr_reads()
+    report = _run_one_film_chart(harness)
+    options = harness.client.app.state.radarr_options
+    started: list[str] = []
+    monkeypatch.setattr(
+        harness.client.app.state.background, "start",
+        lambda key, work: started.append(key) or True,
+    )
+
+    options.note_refreshed()
+    harness.client.get(f"/reports/{report.id}")
+    refreshes_while_fresh = started.count(RADARR_OPTIONS_REFRESH_KEY)
+    options._refreshed_at -= RADARR_OPTIONS_MAX_AGE_SECONDS + 1
+    harness.client.get(f"/reports/{report.id}")
+
+    assert refreshes_while_fresh == 0
+    assert started.count(RADARR_OPTIONS_REFRESH_KEY) == 1
+
+
+def test_a_report_shown_in_place_of_a_newer_week_says_so_on_its_page(
+    harness: AppHarness,
+) -> None:
+    harness.activate()
+    note = "Box Office Mojo's newer chart could not be read: week 2026W31 (rank 1 has no gross)."
+    for report_id, source_note in (("report-20260801-000000-note", note),
+                                   ("report-20260725-000000-none", None)):
+        _save(harness, Report(
+            id=report_id, run_at="2026-08-01T00:00:00+00:00", trigger=RunTrigger.SCHEDULED,
+            status=RunStatus.OK, week="2026W30" if source_note else "2026W29",
+            totals=ReportTotals(movies=0, matched=0), source_note=source_note,
+        ))
+
+    noted = harness.client.get("/reports/report-20260801-000000-note").text
+    plain = harness.client.get("/reports/report-20260725-000000-none").text
+
+    assert "week 2026W31 (rank 1 has no gross)" in noted
+    assert "could not be read" not in plain
+
+
+# --- a title whose lookup failed: said on the page, retried from it ---
+
+
+def _report_with_a_failed_lookup(harness: AppHarness) -> str:
+    report_id = "report-20260801-000000-retry"
+
+    def _row(rank: int, title: str, **found: object) -> MovieResult:
+        return MovieResult(
+            rank=rank, title=title, normalized_title=title.lower(), gross_amount=rank * 1_000,
+            gross_display=f"${rank}.0K", weeks_in_release=1, **found,
+        )
+
+    _save(harness, Report(
+        id=report_id, run_at="2026-08-01T00:00:00+00:00", trigger=RunTrigger.SCHEDULED,
+        status=RunStatus.OK, week="2026W30", totals=ReportTotals(movies=2, matched=0),
+        movies=[
+            _row(1, "Neon Rain", status=MovieStatus.MISSING, action=MovieAction.NONE,
+                 tmdb_id=555),
+            _row(2, "Skin Crawl", status=MovieStatus.MISSING, action=MovieAction.ERROR,
+                 detail="lookup failed: Radarr returned HTTP 503"),
+        ],
+    ))
+    return report_id
+
+
+@respx.mock
+def test_a_failed_lookup_is_said_on_the_page_and_retried_from_it(harness: AppHarness) -> None:
+    """The report was saved and one title was not answered. The page used to show that row
+    as an error for good, with nothing to do about it."""
+    harness.activate()
+    stored = harness.client.app.state.apps.add(
+        name="Radarr", url=FIX_RADARR_URL, api_key=RADARR_KEY
+    )
+    store_radarr_options(harness, stored.id, {4: "HD-1080p"}, ["/movies"])
+    report_id = _report_with_a_failed_lookup(harness)
+    respx.get(f"{FIX_API}/movie").mock(return_value=httpx.Response(200, json=[{
+        "tmdbId": 666, "id": 9, "title": "Skin Crawl", "year": 2025, "hasFile": False,
+    }]))
+    lookup = respx.get(f"{FIX_API}/movie/lookup").mock(return_value=httpx.Response(200, json=[{
+        "tmdbId": 666, "title": "Skin Crawl", "year": 2025, "images": [], "genres": [],
+    }]))
+    respx.get(f"{FIX_API}/queue").mock(return_value=httpx.Response(200, json={"records": []}))
+
+    before = harness.client.get(f"/reports/{report_id}").text
+    response = harness.client.post(
+        f"/reports/{report_id}/retry-titles", follow_redirects=False
+    )
+    after = harness.client.get(response.headers["location"]).text
+
+    assert "1 title awaiting retry" in before
+    assert response.status_code == 303 and "titles_retried" in response.headers["location"]
+    assert lookup.call_count == 1  # the one failed title, not the one already answered
+    assert "awaiting retry" not in after
+    fixed = harness.client.app.state.reports.get(report_id)
+    assert fixed.movies[1].tmdb_id == 666 and fixed.totals.matched == 1
+    assert fixed.run_at == "2026-08-01T00:00:00+00:00"
+
+
+@respx.mock
+def test_a_retry_that_still_fails_says_so_and_is_left_for_the_schedule(
+    harness: AppHarness,
+) -> None:
+    harness.activate()
+    harness.client.app.state.apps.add(name="Radarr", url=FIX_RADARR_URL, api_key=RADARR_KEY)
+    report_id = _report_with_a_failed_lookup(harness)
+    respx.get(f"{FIX_API}/movie").mock(return_value=httpx.Response(200, json=[]))
+    respx.get(f"{FIX_API}/movie/lookup").mock(return_value=httpx.Response(503))
+
+    response = harness.client.post(
+        f"/reports/{report_id}/retry-titles", follow_redirects=False
+    )
+
+    assert "titles_still_failing" in response.headers["location"]
+    assert harness.client.app.state.ingestion.row_retries()[report_id].attempts == 1
+    assert harness.client.app.state.reports.get(report_id).movies[1].action == MovieAction.ERROR
+
+
+def test_the_backfill_banner_says_when_it_is_only_pausing(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness.activate()
+    status = {"running": True, "done": 3, "failed": 0, "deferred": 0, "total": 12,
+              "current_week": "2026W30", "pausing": True}
+    monkeypatch.setattr(harness.client.app.state.backfill, "status", lambda: status)
+
+    pausing = harness.client.get("/reports").text
+    status["pausing"] = False
+    fetching = harness.client.get("/reports").text
+
+    assert "3 of 12 fetched" in pausing
+    assert "Pausing 15–20 seconds before the next week, on purpose" in pausing
+    assert "Backfilling week 2026W30" not in pausing  # nothing is being fetched right now
+    assert "Backfilling week 2026W30" in fetching
+    assert "Pausing" not in fetching

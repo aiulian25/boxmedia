@@ -241,6 +241,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         region=lambda: app.state.filters.load().boxoffice_region,
         corrections=app.state.corrections,
         release_ids=app.state.release_ids,
+        want_posters=app.state.poster_prefetcher.want,
+        library_snapshots=app.state.radarr_library_snapshots,
     )
     app.state.sessions = SessionStore(
         ttl=timedelta(hours=settings.session_ttl_hours),
