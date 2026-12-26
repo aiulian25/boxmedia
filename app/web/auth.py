@@ -123,14 +123,27 @@ def rotate_session(request: Request, response: RedirectResponse, username: str) 
     _set_session_cookie(request, response, sessions.create(username))
 
 
+def _awaiting_first_sign_in(users: UserStore, audit: AuditLog) -> bool:
+    """Whether to tell the visitor where the first-run password is.
+
+    Only until somebody has signed in with it. The page is public, and for as long as the
+    password went unchanged it told every visitor this install still had its temporary
+    one, though whoever had found it once no longer needed telling. The log is read only
+    while that password stands, so an ordinary sign-in page never pays for it.
+    """
+    if not (users.exists() and users.load().must_change_password):
+        return False
+    return all(
+        entry.get("action") != AuditAction.LOGIN_SUCCESS
+        for entry in audit.tail(SIGN_IN_HISTORY_LIMIT)
+    )
+
+
 @router.get(LOGIN_PATH)
 def login_form(request: Request) -> object:
     if getattr(request.state, "user", None) is not None:
         return _redirect(request, LIBRARY_PATH)
-    # First-run hint: while the account still holds the bootstrap password, tell the
-    # admin where to find the credentials. Cleared automatically after they change it.
-    users = request.app.state.users
-    first_run = users.exists() and users.load().must_change_password
+    first_run = _awaiting_first_sign_in(request.app.state.users, request.app.state.audit)
     notice = LOGIN_NOTICES.get(request.query_params.get(STATUS_QUERY_KEY, ""))
     return render(request, "login.html", error=None, first_run=first_run, notice=notice)
 
@@ -157,7 +170,10 @@ def login_submit(
     limiter_key = ip or "unknown"
 
     if not limiter.begin_attempt(limiter_key):
-        audit.record(AuditAction.LOGIN_LOCKED, actor=username, source_ip=ip)
+        # Once per lockout, not once per request: a refusal costs the client nothing, and a
+        # line for each let a locked-out address rotate the whole security history away.
+        if limiter.claim_refusal_report(limiter_key):
+            audit.record(AuditAction.LOGIN_LOCKED, actor=username, source_ip=ip)
         return render(
             request, "login.html", status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             error="Too many failed attempts. Try again later.",

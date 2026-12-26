@@ -543,3 +543,40 @@ def test_the_forced_change_ends_every_other_session(harness: AppHarness) -> None
     # The other holder is out; the admin who set the password is not.
     assert other.get(LIBRARY, follow_redirects=False).headers["location"].endswith(LOGIN)
     assert harness.client.get(LIBRARY, follow_redirects=False).status_code == 200
+
+
+FIRST_RUN_HINT = "First run."
+
+
+def test_a_fresh_install_says_where_the_first_password_is(harness: AppHarness) -> None:
+    assert FIRST_RUN_HINT in harness.client.get("/login").text
+
+
+def test_the_first_run_hint_goes_once_somebody_has_signed_in(harness: AppHarness) -> None:
+    """Signed in with the temporary password and left without changing it. The public page
+    used to go on telling every visitor that this install still had it."""
+    harness.client.post(
+        "/login",
+        data={"username": "admin", "password": harness.bootstrap_password},
+        follow_redirects=False,
+    )
+    harness.client.cookies.clear()
+    assert harness.users.load().must_change_password is True
+
+    assert FIRST_RUN_HINT not in harness.client.get("/login").text
+
+
+def test_a_failed_guess_does_not_take_the_first_run_hint_away(harness: AppHarness) -> None:
+    """Only a sign-in that worked: otherwise any visitor could hide it from the admin."""
+    harness.client.post(
+        "/login", data={"username": "admin", "password": "wrong"}, follow_redirects=False
+    )
+
+    assert FIRST_RUN_HINT in harness.client.get("/login").text
+
+
+def test_an_activated_install_shows_no_first_run_hint(harness: AppHarness) -> None:
+    harness.activate()
+    harness.client.cookies.clear()
+
+    assert FIRST_RUN_HINT not in harness.client.get("/login").text

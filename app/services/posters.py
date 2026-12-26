@@ -29,6 +29,19 @@ MAX_POSTER_BYTES = 5 * 1024 * 1024  # skip an oversized/garbage URL rather than 
 # image host being down costs one attempt per page-load burst instead of one per poster
 # per view; short enough that a passing blip does not cost the poster until a restart.
 FAILED_RETRY_AFTER_SECONDS = 300.0
+# The only places a poster is fetched from. Radarr, Sonarr, TMDB and Trakt all hand out
+# artwork on these two hosts, and the address arrives inside a response from another server:
+# fetching whatever it named let that server point this one at any address it could reach.
+# HTTPS only, so nobody on the path can swap the answer either.
+POSTER_URL_SCHEME = "https"
+POSTER_HOSTS = frozenset({"image.tmdb.org", "artworks.thetvdb.com"})
+# How a JPEG, a PNG and a WebP begin. The file is served as an image whatever it holds, so
+# anything else is not stored.
+_JPEG_SIGNATURE = b"\xff\xd8\xff"
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_RIFF_SIGNATURE = b"RIFF"
+_WEBP_SIGNATURE = b"WEBP"
+_WEBP_SIGNATURE_OFFSET = 8
 
 # Radarr hands out TMDB's `original`, which for a poster is ~1 MB and up to 3 MB. A page
 # of 32 of those is ~35 MB that paints in visible progressive-decode passes. TMDB serves
@@ -69,6 +82,25 @@ def sized(url: str | None, width: str) -> str | None:
     return f"{prefix}{_TMDB_IMAGE_PATH}{width}/{path}"
 
 
+def is_poster_source(url: str) -> bool:
+    """Whether `url` is somewhere a poster may be fetched from.
+
+    Parsed by httpx, the same code that would make the request, so the host judged here is
+    the host that would be connected to.
+    """
+    try:
+        parsed = httpx.URL(url)
+    except httpx.InvalidURL:
+        return False
+    return parsed.scheme == POSTER_URL_SCHEME and parsed.host in POSTER_HOSTS
+
+
+def _is_image(payload: bytes) -> bool:
+    webp_marker = payload[_WEBP_SIGNATURE_OFFSET : _WEBP_SIGNATURE_OFFSET + len(_WEBP_SIGNATURE)]
+    is_webp = payload.startswith(_RIFF_SIGNATURE) and webp_marker == _WEBP_SIGNATURE
+    return payload.startswith((_JPEG_SIGNATURE, _PNG_SIGNATURE)) or is_webp
+
+
 class PosterCache:
     def __init__(self, cache_dir: Path) -> None:
         self._dir = cache_dir / POSTER_SUBDIR
@@ -95,7 +127,7 @@ class PosterCache:
         target = self._dir / self._name(url)
         if target.exists():
             return True
-        if self._failed_recently(url):
+        if not is_poster_source(url) or self._failed_recently(url):
             return False
         try:
             # A hard wall-clock bound on top of httpx's timeouts, which are per-operation:
@@ -106,9 +138,9 @@ class PosterCache:
             )
         except (httpx.HTTPError, TimeoutError):
             payload = None
-        if payload is None:
-            # Unreachable, refused, or past the size cap — all of them mean "do not ask
-            # this URL again for a while".
+        if payload is None or not _is_image(payload):
+            # Unreachable, refused, past the size cap, or not an image — all of them mean
+            # "do not ask this URL again for a while".
             self._failed_at[url] = time.monotonic()
             return False
         # Atomic write (temp + fsync + rename) so an interrupted download never leaves a

@@ -18,6 +18,29 @@ def test_security_headers_present(harness: AppHarness) -> None:
     assert response.headers["referrer-policy"] == "no-referrer"
 
 
+def test_browser_features_and_cross_origin_access_are_switched_off(harness: AppHarness) -> None:
+    response = harness.client.get("/login")
+    assert "camera=()" in response.headers["permissions-policy"]
+    assert response.headers["cross-origin-opener-policy"] == "same-origin"
+    assert response.headers["cross-origin-resource-policy"] == "same-origin"
+    assert response.headers["cross-origin-embedder-policy"] == "require-corp"
+
+
+def test_pages_and_redirects_are_never_stored_but_static_files_may_be(
+    harness: AppHarness,
+) -> None:
+    """The sign-in page carries a CSRF token and every other page a signed-in person's
+    data. A versioned stylesheet is the one kind of thing worth a browser keeping."""
+    assert harness.client.get("/login").headers["cache-control"] == "no-store"
+    redirect = harness.client.get("/library", follow_redirects=False)
+    assert redirect.headers["cache-control"] == "no-store"
+    harness.activate()
+    assert harness.client.get("/library").headers["cache-control"] == "no-store"
+    stylesheet = harness.client.get("/static/css/app.css")
+    assert stylesheet.status_code == 200
+    assert stylesheet.headers.get("cache-control") != "no-store"
+
+
 def test_headers_on_redirects_too(harness: AppHarness) -> None:
     # An unauthenticated protected route 303s — headers must still be applied.
     response = harness.client.get("/library", follow_redirects=False)
@@ -42,6 +65,24 @@ def test_login_lockout_after_five_failures(harness: AppHarness) -> None:
         follow_redirects=False,
     )
     assert still_locked.status_code == 429
+
+
+def test_a_locked_out_client_cannot_flood_the_audit_log(harness: AppHarness) -> None:
+    """Every refused request used to write a line, at no cost to the sender: enough of them
+    rotated the security history away and pushed the failures out of the sign-in notice."""
+    wrong = {"username": "admin", "password": "wrong"}
+    for _ in range(5):
+        harness.client.post("/login", data=wrong, follow_redirects=False)
+    lines_when_locked = len(harness.audit_lines())
+
+    refused = [
+        harness.client.post("/login", data=wrong, follow_redirects=False).status_code
+        for _ in range(40)
+    ]
+
+    assert refused == [429] * 40
+    assert len(harness.audit_lines()) == lines_when_locked
+    assert "\n".join(harness.audit_lines()).count("login_locked") == 1
 
 
 def test_a_burst_of_guesses_gets_no_more_tries_than_the_limit(tmp_path) -> None:  # noqa: ANN001

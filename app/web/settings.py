@@ -220,6 +220,9 @@ _ERROR = "error"
 STATUS_MESSAGES: dict[str, tuple[str, str]] = {
     ProfileStatus.PASSWORD_CHANGED: (_SUCCESS, "Password changed."),
     ProfileStatus.WRONG_CURRENT: (_ERROR, "Your current password is incorrect."),
+    ProfileStatus.TOO_MANY_ATTEMPTS: (
+        _ERROR, "Too many wrong attempts at your current password. Try again later."
+    ),
     ProfileStatus.POLICY: (
         _ERROR,
         "New password does not meet the policy (12+ chars, letters + numbers).",

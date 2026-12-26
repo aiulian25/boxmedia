@@ -347,3 +347,74 @@ def test_the_caller_can_act_immediately_after_changing_their_password(
 
     assert acted.status_code == 303
     assert ProfileStatus.THEME_UPDATED in acted.headers["location"]
+
+
+def _try_password_change(harness: AppHarness, current: str) -> str:
+    response = harness.client.post(
+        "/account/password",
+        data={
+            "current_password": current,
+            "new_password": NEW_PASSWORD,
+            "confirm_password": NEW_PASSWORD,
+        },
+        follow_redirects=False,
+    )
+    return response.headers["location"].rsplit("=", 1)[1]
+
+
+def test_guessing_the_current_password_is_limited_like_sign_in(harness: AppHarness) -> None:
+    """A copied session cookie used to be unlimited guesses at the password itself, which
+    turns a session that expires into a credential that does not."""
+    active = harness.activate()
+    limit = harness.settings.login_max_attempts
+
+    wrong = [_try_password_change(harness, f"guess-{number}") for number in range(limit)]
+    refused = [_try_password_change(harness, f"more-{number}") for number in range(20)]
+    even_the_right_one = _try_password_change(harness, active)
+
+    assert wrong == [ProfileStatus.WRONG_CURRENT] * limit
+    assert refused == [ProfileStatus.TOO_MANY_ATTEMPTS] * 20
+    assert even_the_right_one == ProfileStatus.TOO_MANY_ATTEMPTS
+    assert harness.users.verify_password(active) is True  # nothing was changed
+    audit = "\n".join(harness.audit_lines())
+    assert audit.count("too_many_attempts") == 1  # one line for the lockout, not one each
+    assert "Too many wrong attempts" in harness.client.get(
+        f"/settings?status={ProfileStatus.TOO_MANY_ATTEMPTS}"
+    ).text
+
+
+def test_a_locked_password_change_does_not_lock_sign_in(harness: AppHarness) -> None:
+    """Its own bucket: the admin can still sign in, and use 'sign out everywhere'."""
+    active = harness.activate()
+    for number in range(harness.settings.login_max_attempts):
+        _try_password_change(harness, f"guess-{number}")
+
+    response = harness.client.post(
+        "/login", data={"username": "admin", "password": active}, follow_redirects=False
+    )
+
+    assert response.status_code == 303
+    assert "/library" in response.headers["location"]
+
+
+def test_a_successful_change_forgets_earlier_wrong_attempts(harness: AppHarness) -> None:
+    active = harness.activate()
+    almost = harness.settings.login_max_attempts - 1
+    for number in range(almost):
+        _try_password_change(harness, f"typo-{number}")
+
+    assert _try_password_change(harness, active) == ProfileStatus.PASSWORD_CHANGED
+    typos_after = [
+        harness.client.post(
+            "/account/password",
+            data={
+                "current_password": f"typo-again-{number}",
+                "new_password": "third9password",
+                "confirm_password": "third9password",
+            },
+            follow_redirects=False,
+        ).headers["location"].rsplit("=", 1)[1]
+        for number in range(almost)
+    ]
+
+    assert typos_after == [ProfileStatus.WRONG_CURRENT] * almost

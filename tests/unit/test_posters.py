@@ -8,6 +8,7 @@ import threading
 from pathlib import Path
 
 import httpx
+import pytest
 import respx
 
 from app.services import posters
@@ -22,16 +23,18 @@ from app.services.posters import (
     SERIES_POSTER_WIDTH,
     PosterCache,
     PosterPrefetcher,
+    is_poster_source,
     sized,
 )
 from app.services.tmdb import image_url
 
-POSTER_URL = "http://radarr.local/MediaCover/1/poster.jpg"
+POSTER_URL = "https://image.tmdb.org/t/p/w500/one.jpg"
+JPEG_BYTES = b"\xff\xd8\xff jpeg"
 
 
 @respx.mock
 async def test_ensure_caches_a_normal_poster(tmp_path: Path) -> None:
-    respx.get(POSTER_URL).mock(return_value=httpx.Response(200, content=b"\xff\xd8\xff jpeg"))
+    respx.get(POSTER_URL).mock(return_value=httpx.Response(200, content=JPEG_BYTES))
     cache = PosterCache(tmp_path)
     async with httpx.AsyncClient() as client:
         assert await cache.ensure(client, POSTER_URL) is True
@@ -79,7 +82,7 @@ def test_serve_path_returns_existing_cached_file(tmp_path: Path) -> None:
     assert cache.serve_path(name) == target
 
 
-OTHER_POSTER_URL = "http://radarr.local/MediaCover/2/poster.jpg"
+OTHER_POSTER_URL = "https://image.tmdb.org/t/p/w500/two.jpg"
 
 
 def _seed(cache_dir: Path, url: str, cache: PosterCache) -> Path:
@@ -125,7 +128,7 @@ def test_size_bytes_sums_the_cache(tmp_path: Path) -> None:
 # --- streaming cap + negative cache (review step 7) ---
 
 ONE_MEGABYTE = b"x" * (1024 * 1024)
-POSTER_URL = "http://images.example/poster.jpg"
+POSTER_URL = "https://image.tmdb.org/t/p/w500/three.jpg"
 
 
 def _endless_megabytes(counter: dict[str, int]):  # noqa: ANN202
@@ -162,14 +165,14 @@ async def test_an_endless_body_is_cut_off_at_the_cap(tmp_path: Path) -> None:
 
 @respx.mock
 async def test_a_normal_poster_still_downloads(tmp_path: Path) -> None:
-    respx.get(POSTER_URL).mock(return_value=httpx.Response(200, content=b"jpeg-bytes"))
+    respx.get(POSTER_URL).mock(return_value=httpx.Response(200, content=JPEG_BYTES))
     cache = PosterCache(tmp_path)
 
     async with httpx.AsyncClient() as client:
         assert await cache.ensure(client, POSTER_URL) is True
 
     assert cache.is_cached(POSTER_URL)
-    assert (tmp_path / POSTER_SUBDIR / cache.local_name(POSTER_URL)).read_bytes() == b"jpeg-bytes"
+    assert (tmp_path / POSTER_SUBDIR / cache.local_name(POSTER_URL)).read_bytes() == JPEG_BYTES
 
 
 @respx.mock
@@ -207,7 +210,7 @@ async def test_a_failure_is_retried_once_it_is_old_enough(tmp_path: Path) -> Non
     """A blip must not cost the poster until the container restarts — the reason this
     is an expiring record rather than a permanent blacklist."""
     route = respx.get(POSTER_URL).mock(
-        side_effect=[httpx.Response(503), httpx.Response(200, content=b"jpeg-bytes")]
+        side_effect=[httpx.Response(503), httpx.Response(200, content=JPEG_BYTES)]
     )
     cache = PosterCache(tmp_path)
 
@@ -223,7 +226,7 @@ async def test_a_failure_is_retried_once_it_is_old_enough(tmp_path: Path) -> Non
 
 @respx.mock
 async def test_an_already_cached_poster_is_never_re_requested(tmp_path: Path) -> None:
-    route = respx.get(POSTER_URL).mock(return_value=httpx.Response(200, content=b"jpeg-bytes"))
+    route = respx.get(POSTER_URL).mock(return_value=httpx.Response(200, content=JPEG_BYTES))
     cache = PosterCache(tmp_path)
 
     async with httpx.AsyncClient() as client:
@@ -249,7 +252,7 @@ async def test_a_tmdb_poster_is_cached_under_its_sha1(tmp_path: Path) -> None:
     nothing about where the bytes came from — which is what lets the CSP stay
     `img-src 'self'` with no third-party host allow-listed."""
     respx.get(TMDB_POSTER).mock(
-        return_value=httpx.Response(200, content=b"\xff\xd8\xff jpeg")
+        return_value=httpx.Response(200, content=JPEG_BYTES)
     )
     cache = PosterCache(tmp_path)
     async with httpx.AsyncClient() as client:
@@ -300,7 +303,7 @@ async def test_a_tmdb_url_survives_a_round_trip_through_sized(tmp_path: Path) ->
     assert composed == TMDB_POSTER
     assert sized(composed, SERIES_POSTER_WIDTH) == composed
 
-    respx.get(TMDB_POSTER).mock(return_value=httpx.Response(200, content=b"jpeg"))
+    respx.get(TMDB_POSTER).mock(return_value=httpx.Response(200, content=JPEG_BYTES))
     cache = PosterCache(tmp_path)
     async with httpx.AsyncClient() as client:
         await cache.ensure(client, sized(composed, SERIES_POSTER_WIDTH))
@@ -334,7 +337,7 @@ async def test_the_poster_write_happens_off_the_event_loop(
     an fsync and a rename — plus however long the filestore lock is already held by a
     backup. On the loop thread that stops every other request for the duration.
     """
-    respx.get(POSTER_URL).mock(return_value=httpx.Response(200, content=b"\xff\xd8\xff jpeg"))
+    respx.get(POSTER_URL).mock(return_value=httpx.Response(200, content=JPEG_BYTES))
     writing_threads: list[threading.Thread] = []
     real_write = posters.atomic_write_bytes
 
@@ -427,3 +430,73 @@ async def test_a_poster_queued_while_the_worker_is_busy_is_picked_up_by_it(
     await background.idle()
 
     assert sorted(cache.fetched) == ["http://img.local/first.jpg", "http://img.local/second.jpg"]
+
+
+@pytest.mark.parametrize("url", [
+    "http://169.254.169.254/latest/meta-data/",  # a cloud host's own metadata service
+    "http://radarr.local:7878/MediaCover/1/poster.jpg",  # a machine on the LAN
+    "http://image.tmdb.org/t/p/w500/one.jpg",  # the right host, readable by anyone on the path
+    "https://image.tmdb.org.evil.example/t/p/w500/one.jpg",
+    "https://evil.example/@image.tmdb.org/one.jpg",
+    "https://image.tmdb.org@evil.example/one.jpg",
+    "file:///data/config/user.yml",
+    "/MediaCover/1/poster.jpg",  # what Radarr gives for artwork it holds itself
+    "",
+])
+@respx.mock(assert_all_called=False)
+async def test_a_poster_is_only_fetched_from_where_posters_live(
+    respx_mock: respx.MockRouter, tmp_path: Path, url: str
+) -> None:
+    """The address comes out of another server's response. Fetching whatever it named let
+    that server aim this one at anything it could reach, and kept the answer."""
+    everything = respx_mock.route().mock(return_value=httpx.Response(200, content=JPEG_BYTES))
+    cache = PosterCache(tmp_path)
+
+    async with httpx.AsyncClient() as client:
+        assert await cache.ensure(client, url) is False
+
+    assert not is_poster_source(url)
+    assert not everything.called
+    assert not cache.is_cached(url)
+
+
+@pytest.mark.parametrize("url", [
+    "https://image.tmdb.org/t/p/w500/one.jpg",
+    "https://artworks.thetvdb.com/banners/v4/series/1/posters/one.jpg",
+])
+def test_the_two_artwork_hosts_are_poster_sources(url: str) -> None:
+    assert is_poster_source(url)
+
+
+@pytest.mark.parametrize("body", [
+    JPEG_BYTES,
+    b"\x89PNG\r\n\x1a\n rest",
+    b"RIFF\x00\x00\x00\x00WEBPVP8 rest",
+])
+@respx.mock
+async def test_the_three_image_kinds_are_stored(tmp_path: Path, body: bytes) -> None:
+    respx.get(POSTER_URL).mock(return_value=httpx.Response(200, content=body))
+    cache = PosterCache(tmp_path)
+
+    async with httpx.AsyncClient() as client:
+        assert await cache.ensure(client, POSTER_URL) is True
+
+
+@pytest.mark.parametrize("body", [
+    b"<html><body>router admin</body></html>",
+    b'{"secret": "value"}',
+    b"RIFF\x00\x00\x00\x00WAVEfmt ",
+    b"",
+])
+@respx.mock
+async def test_a_body_that_is_not_an_image_is_not_stored(tmp_path: Path, body: bytes) -> None:
+    """It would be served as an image whatever it held."""
+    route = respx.get(POSTER_URL).mock(return_value=httpx.Response(200, content=body))
+    cache = PosterCache(tmp_path)
+
+    async with httpx.AsyncClient() as client:
+        assert await cache.ensure(client, POSTER_URL) is False
+        assert await cache.ensure(client, POSTER_URL) is False
+
+    assert not cache.is_cached(POSTER_URL)
+    assert route.call_count == 1  # remembered as a failure, like any other

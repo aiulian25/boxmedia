@@ -46,8 +46,11 @@ EXISTING_INSTALL_MARKERS = ("config/apps.yml", "config/user.yml")
 KEY_MODE = 0o600
 
 
-def _own(path: Path) -> None:
-    os.chown(path, APP_UID, APP_GID)
+def _own(path: Path, *, follow_symlinks: bool = False) -> None:
+    """Hand `path` to the app. A link is handed over itself, never what it points at: this
+    runs as root over everything in the data directory, and following one would give the
+    app a file that was never inside it."""
+    os.chown(path, APP_UID, APP_GID, follow_symlinks=follow_symlinks)
 
 
 def prepare_data_dir(data_dir: Path = DATA_DIR) -> bool:
@@ -108,6 +111,15 @@ def _clear_docker_placeholder(key_file: Path) -> None:
     key_file.rmdir()
 
 
+def _write_new_key(key_file: Path) -> None:
+    """Owner-only from the moment it exists: written first and tightened after, it was
+    readable by other users of the host for as long as that took. Exclusive, so nothing
+    already at this path, a link included, is ever written through."""
+    descriptor = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, KEY_MODE)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(base64.urlsafe_b64encode(generate_key()))
+
+
 def _place_key(key_file: Path, data_dir: Path) -> bool:
     if key_file.is_dir():
         _clear_docker_placeholder(key_file)
@@ -119,7 +131,9 @@ def _place_key(key_file: Path, data_dir: Path) -> bool:
         # died on a bare `PermissionError: /secrets/boxmedia.key` with none of the
         # guidance the missing-key path gives — a first `up -d` that fails for a reason
         # the init service exists to prevent. Root here, so it is simply fixed.
-        _own(key_file)
+        # Followed, unlike every other hand-over: a key the admin made a link still has to
+        # be readable, and it is the one path here they named themselves.
+        _own(key_file, follow_symlinks=True)
         return False
     if has_existing_install(data_dir):
         raise SystemExit(
@@ -129,8 +143,7 @@ def _place_key(key_file: Path, data_dir: Path) -> bool:
             "  fresh — a new key here would make that data permanently unreadable."
         )
 
-    key_file.write_bytes(base64.urlsafe_b64encode(generate_key()))
-    key_file.chmod(KEY_MODE)
+    _write_new_key(key_file)
     _own(key_file)
     return True
 

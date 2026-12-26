@@ -28,11 +28,17 @@ MAX_DISPLAY_NAME_LENGTH = 60
 MAX_USERNAME_LENGTH = 60
 # RFC 5321's maximum mailbox length.
 MAX_EMAIL_LENGTH = 254
+# What the current-password check is rate-limited under. One key for the account, never the
+# caller's address: whoever is guessing here already holds a session, and can change address
+# as often as they like. Not an address, so it cannot collide with a sign-in's own bucket.
+PASSWORD_CHANGE_LIMITER_KEY = "password-change"  # noqa: S105 — a bucket name, not a secret
+TOO_MANY_ATTEMPTS_REASON = "too_many_attempts"
 
 
 class ProfileStatus:
     PASSWORD_CHANGED = "password_changed"  # noqa: S105 — status code, not a secret
     WRONG_CURRENT = "wrong_current"
+    TOO_MANY_ATTEMPTS = "too_many_attempts"
     POLICY = "policy"
     MISMATCH = "mismatch"
     PROFILE_UPDATED = "profile_updated"
@@ -48,6 +54,13 @@ def _back_to_settings(request: Request, code: str) -> RedirectResponse:
     )
 
 
+def _audit_too_many_attempts(request: Request, username: str) -> None:
+    request.app.state.audit.record(
+        AuditAction.PASSWORD_CHANGE_REJECTED,
+        actor=username, source_ip=client_ip(request), reason=TOO_MANY_ATTEMPTS_REASON,
+    )
+
+
 @router.post("/account/password")
 def change_own_password(
     request: Request,
@@ -60,12 +73,26 @@ def change_own_password(
     audit = request.app.state.audit
     ip = client_ip(request)
 
-    if not users.verify_password(current_password):
+    # The same limiter as sign-in. Without it a copied session cookie was unlimited guesses at
+    # the password itself, turning a session that expires into a credential that does not.
+    limiter = request.app.state.rate_limiter
+    if not limiter.begin_attempt(PASSWORD_CHANGE_LIMITER_KEY):
+        if limiter.claim_refusal_report(PASSWORD_CHANGE_LIMITER_KEY):
+            _audit_too_many_attempts(request, user.username)
+        return _back_to_settings(request, ProfileStatus.TOO_MANY_ATTEMPTS)
+    try:
+        current_is_right = users.verify_password(current_password)
+        if not current_is_right and limiter.record_failure(PASSWORD_CHANGE_LIMITER_KEY):
+            _audit_too_many_attempts(request, user.username)
+    finally:
+        limiter.end_attempt(PASSWORD_CHANGE_LIMITER_KEY)
+    if not current_is_right:
         audit.record(
             AuditAction.PASSWORD_CHANGE_REJECTED,
             actor=user.username, source_ip=ip, reason="wrong_current",
         )
         return _back_to_settings(request, ProfileStatus.WRONG_CURRENT)
+    limiter.reset(PASSWORD_CHANGE_LIMITER_KEY)
 
     if new_password != confirm_password:
         return _back_to_settings(request, ProfileStatus.MISMATCH)

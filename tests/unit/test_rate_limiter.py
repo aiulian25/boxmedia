@@ -92,3 +92,38 @@ def test_a_finished_claim_leaves_nothing_behind() -> None:
     limiter.begin_attempt(IP_A)
     limiter.end_attempt(IP_A)
     assert limiter._in_flight == {}
+
+
+def test_a_lockout_is_reported_once_however_often_it_is_refused() -> None:
+    """A refused attempt costs the client nothing, so a report for each one let a locked-out
+    address fill the audit log. The lock itself is the report; the refusals add none."""
+    clock = [0.0]
+    limiter = LoginRateLimiter(max_attempts=2, lock_seconds=60)
+    limiter._now = lambda: clock[0]
+    limiter.record_failure(IP_A)
+    assert limiter.record_failure(IP_A) is True  # locks, and the caller reports that
+
+    assert [limiter.claim_refusal_report(IP_A) for _ in range(50)] == [False] * 50
+    assert limiter.claim_refusal_report(IP_B) is True  # another address is its own story
+
+    clock[0] = 61.0  # the lockout has run out: the next one is news again
+    assert limiter.claim_refusal_report(IP_A) is True
+    assert limiter.claim_refusal_report(IP_A) is False
+
+
+def test_a_refusal_before_any_lock_is_reported_once() -> None:
+    """A burst is refused while its first guesses are still being checked, with no lock yet."""
+    limiter = LoginRateLimiter(max_attempts=1)
+    assert limiter.begin_attempt(IP_A) is True
+    assert limiter.begin_attempt(IP_A) is False
+
+    assert limiter.claim_refusal_report(IP_A) is True
+    assert limiter.claim_refusal_report(IP_A) is False
+
+
+def test_a_successful_sign_in_clears_the_reported_lockout() -> None:
+    limiter = LoginRateLimiter(max_attempts=1)
+    limiter.record_failure(IP_A)
+    limiter.reset(IP_A)
+
+    assert limiter.claim_refusal_report(IP_A) is True

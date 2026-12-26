@@ -31,6 +31,23 @@ CSP = (
     "form-action 'self'"
 )
 HSTS = "max-age=63072000; includeSubDomains"
+# Nothing in this app uses a device or browser feature, so every one a page could ask for
+# is switched off, for the page and for anything it might ever embed.
+PERMISSIONS_POLICY = (
+    "accelerometer=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), "
+    "magnetometer=(), microphone=(), payment=(), usb=()"
+)
+# Every script, style and image is served from this origin (the poster cache exists for
+# that), so the page can refuse to be opened, embedded or read by any other one.
+SAME_ORIGIN = "same-origin"
+EMBEDDER_POLICY = "require-corp"
+NO_STORE = "no-store"
+# What a browser may keep: versioned static files and cached posters. Everything else is a
+# page, a redirect, JSON or a download, each of which can carry a signed-in person's data
+# or a CSRF token, and none of which should be replayed from a cache or a shared proxy.
+CACHEABLE_CONTENT_TYPES = (
+    "image/", "text/css", "text/javascript", "application/javascript", "font/",
+)
 MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 DEFAULT_MAX_ATTEMPTS = 5
@@ -184,9 +201,19 @@ def install(app: FastAPI) -> None:
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Permissions-Policy"] = PERMISSIONS_POLICY
+        response.headers["Cross-Origin-Opener-Policy"] = SAME_ORIGIN
+        response.headers["Cross-Origin-Resource-Policy"] = SAME_ORIGIN
+        response.headers["Cross-Origin-Embedder-Policy"] = EMBEDDER_POLICY
+        if not response.headers.get("content-type", "").startswith(CACHEABLE_CONTENT_TYPES):
+            response.headers.setdefault("Cache-Control", NO_STORE)
         if _is_https(request):
             response.headers["Strict-Transport-Security"] = HSTS
         return response
+
+
+def _still_ahead(deadlines: dict[str, float], now: float) -> dict[str, float]:
+    return {key: until for key, until in deadlines.items() if until > now}
 
 
 class LoginRateLimiter:
@@ -212,6 +239,9 @@ class LoginRateLimiter:
         # Attempts claimed and not yet returned. An entry lives only while a request is in
         # its password check, so this map cannot grow past the number of requests in flight.
         self._in_flight: dict[str, int] = {}
+        # Until when a key's refusals have already been reported. A refusal costs the client
+        # nothing, so one audit line each let a locked-out address write without limit.
+        self._refusal_reported_until: dict[str, float] = {}
         self._lock = threading.Lock()
 
     def _now(self) -> float:
@@ -259,6 +289,18 @@ class LoginRateLimiter:
                 return
             self._in_flight.pop(key, None)
 
+    def claim_refusal_report(self, key: str) -> bool:
+        """Whether a refused attempt from `key` should be reported. True once per lockout
+        period, counting the report `record_failure` asks for when it locks the key."""
+        with self._lock:
+            now = self._now()
+            if self._refusal_reported_until.get(key, now) > now:
+                return False
+            if len(self._refusal_reported_until) > MAX_TRACKED_KEYS:
+                self._refusal_reported_until = _still_ahead(self._refusal_reported_until, now)
+            self._refusal_reported_until[key] = now + self._lock_seconds
+            return True
+
     def record_failure(self, key: str) -> bool:
         """Record a failed attempt. Returns True if the key is now locked out."""
         with self._lock:
@@ -273,11 +315,7 @@ class LoginRateLimiter:
                     if now - value[1] <= self._window_seconds
                 }
             if len(self._locked_until) > MAX_TRACKED_KEYS:
-                self._locked_until = {
-                    tracked_key: until
-                    for tracked_key, until in self._locked_until.items()
-                    if until > now
-                }
+                self._locked_until = _still_ahead(self._locked_until, now)
             count, window_start = self._failures.get(key, (0, now))
             if now - window_start > self._window_seconds:
                 count, window_start = 0, now
@@ -285,6 +323,7 @@ class LoginRateLimiter:
             self._failures[key] = (count, window_start)
             if count >= self._max_attempts:
                 self._locked_until[key] = now + self._lock_seconds
+                self._refusal_reported_until[key] = now + self._lock_seconds
                 self._failures.pop(key, None)
                 return True
             return False
@@ -293,3 +332,4 @@ class LoginRateLimiter:
         with self._lock:
             self._failures.pop(key, None)
             self._locked_until.pop(key, None)
+            self._refusal_reported_until.pop(key, None)

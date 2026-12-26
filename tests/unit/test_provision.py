@@ -23,7 +23,7 @@ def owned(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
     """Records every chown, since a test process cannot make a real one."""
     calls: list[Path] = []
 
-    def _chown(path, uid: int, gid: int) -> None:  # noqa: ANN001
+    def _chown(path, uid: int, gid: int, **_: bool) -> None:  # noqa: ANN001
         if (uid, gid) == (os.getuid(), os.getgid()):
             return  # init taking a directory back for the length of its own work
         assert (uid, gid) == (provision.APP_UID, provision.APP_GID)
@@ -58,6 +58,47 @@ def test_existing_content_is_handed_over_too(tmp_path: Path, owned) -> None:
     provision.prepare_data_dir(data)
 
     assert {path.name for path in owned} >= {"data", "config", "user.yml"}
+
+
+@pytest.fixture
+def followed(monkeypatch: pytest.MonkeyPatch) -> dict[Path, bool]:
+    """Whether each hand-over to the app followed links, by path."""
+    calls: dict[Path, bool] = {}
+
+    def _chown(path, uid: int, gid: int, *, follow_symlinks: bool = True) -> None:  # noqa: ANN001
+        if uid == provision.APP_UID:
+            calls[Path(path)] = follow_symlinks
+
+    monkeypatch.setattr(provision.os, "chown", _chown)
+    return calls
+
+
+def test_a_link_in_the_data_directory_is_not_followed(tmp_path: Path, followed) -> None:
+    """Init is root and walks everything under /data. Following a link there handed the app
+    whatever the link pointed at, which was never in the data directory."""
+    data = tmp_path / "data"
+    data.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("not the app's", encoding="utf-8")
+    (data / "link").symlink_to(outside)
+    (data / "real.yml").write_text("x", encoding="utf-8")
+
+    provision.prepare_data_dir(data)
+
+    assert followed == {data: False, data / "link": False, data / "real.yml": False}
+
+
+def test_a_key_the_admin_made_a_link_is_still_handed_over(tmp_path: Path, followed) -> None:
+    """The one path followed: handing over only the link would leave the key unreadable."""
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    (secrets / "real.key").write_bytes(b"key")
+    (secrets / "boxmedia.key").symlink_to(secrets / "real.key")
+
+    provision.prepare_key(secrets / "boxmedia.key", tmp_path / "data")
+
+    assert followed[secrets / "boxmedia.key"] is True
+    assert followed[secrets] is False
 
 
 def test_a_directory_already_owned_by_the_app_is_left_alone(
@@ -95,18 +136,18 @@ def test_the_key_directory_is_held_while_writing_and_handed_over_after(
     that, because a stubbed chown cannot refuse anything. This pins the order that needs."""
     key_file = tmp_path / "secrets" / "boxmedia.key"
     events: list[str] = []
-    real_write = Path.write_bytes
+    real_write = provision._write_new_key
 
-    def chown(path, uid: int, gid: int) -> None:  # noqa: ANN001
+    def chown(path, uid: int, gid: int, **_: bool) -> None:  # noqa: ANN001
         if Path(path) == key_file.parent:
             events.append("held" if uid == os.getuid() else "handed-over")
 
-    def write(self: Path, data: bytes) -> int:
+    def write(path: Path) -> None:
         events.append("written")
-        return real_write(self, data)
+        real_write(path)
 
     monkeypatch.setattr(provision.os, "chown", chown)
-    monkeypatch.setattr(Path, "write_bytes", write)
+    monkeypatch.setattr(provision, "_write_new_key", write)
     monkeypatch.setattr(provision, "APP_UID", os.getuid() + 1)
 
     provision.prepare_key(key_file, tmp_path / "data")
@@ -141,8 +182,7 @@ def test_an_existing_install_gets_its_key_directory_handed_over_too(
 
 def test_a_key_at_the_filesystem_root_does_not_take_the_root_with_it(owned, monkeypatch) -> None:
     key_file = Path("/boxmedia-test-that-is-not-created.key")
-    monkeypatch.setattr(Path, "write_bytes", lambda *_: None)
-    monkeypatch.setattr(Path, "chmod", lambda *_: None)
+    monkeypatch.setattr(provision, "_write_new_key", lambda _: None)
 
     provision.prepare_key(key_file, Path("/nonexistent-data"))
 
@@ -156,6 +196,36 @@ def test_a_first_run_gets_a_usable_key(tmp_path: Path, owned) -> None:
     assert len(load_key(key)) == KEY_LENGTH_BYTES  # the app's own loader accepts it
     assert key.stat().st_mode & 0o777 == provision.KEY_MODE
     assert key in owned
+
+
+def test_a_new_key_is_never_readable_by_anyone_else(
+    tmp_path: Path, owned, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It used to be written with the default mode and tightened on the next line. With the
+    tightening taken away and nothing masked, the mode it is CREATED with is what is left."""
+    monkeypatch.setattr(Path, "chmod", lambda self, mode: None)
+    key = tmp_path / "secrets" / "boxmedia.key"
+    previous_umask = os.umask(0)
+    try:
+        assert provision.prepare_key(key, tmp_path / "data") is True
+    finally:
+        os.umask(previous_umask)
+
+    assert key.stat().st_mode & 0o777 == provision.KEY_MODE
+    assert len(load_key(key)) == KEY_LENGTH_BYTES
+
+
+def test_a_new_key_is_not_written_through_a_link(tmp_path: Path, owned) -> None:
+    """A dangling link at the key path reads as "no key", and a plain write followed it."""
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    elsewhere = tmp_path / "elsewhere.txt"
+    (secrets / "boxmedia.key").symlink_to(elsewhere)
+
+    with pytest.raises(FileExistsError):
+        provision.prepare_key(secrets / "boxmedia.key", tmp_path / "data")
+
+    assert not elsewhere.exists()
 
 
 def test_an_existing_key_is_never_rewritten(tmp_path: Path, owned) -> None:
@@ -376,6 +446,20 @@ def _forwarded_allow_ips_default(compose: dict) -> str:
     assert variable in {"${BM_FORWARDED_ALLOW_IPS", "${BM_DEV_FORWARDED_ALLOW_IPS"}, setting
     assert separator, f"no default to fall back on: {setting}"
     return default.rstrip("}")
+
+
+# What the app was measured at when the ceiling was set: its thread pool stops at 40, and it
+# peaked at 22 processes and threads under a sign-in burst.
+THREAD_POOL_SIZE = 40
+
+
+def test_both_stacks_cap_how_many_processes_the_app_may_start() -> None:
+    """Without a ceiling, anything running in the container can fork until the host has no
+    process ids left. Low enough to stop that, and well clear of what the app really uses."""
+    for name, compose in (("published", _compose()), ("dev", _dev_compose())):
+        limit = compose["services"]["boxmedia"]["deploy"]["resources"]["limits"].get("pids")
+        assert limit is not None, f"{name} stack has no process limit"
+        assert THREAD_POOL_SIZE * 2 <= limit <= 1024, f"{name}: {limit}"
 
 
 def test_no_stack_trusts_every_peer() -> None:
