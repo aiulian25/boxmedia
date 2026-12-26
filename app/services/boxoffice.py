@@ -10,16 +10,21 @@ reordered column does not break matching.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import multiprocessing
 import re
+import resource
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
+from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import quote, urljoin
 
 import httpx
 from bs4 import BeautifulSoup
+from bs4.builder import ParserRejectedMarkup
 from pydantic import BaseModel, Field, ValidationError
 
 # Deliberately duplicated with app.core.config.DEFAULT_BOXOFFICE_URL so core never
@@ -171,13 +176,23 @@ def week_chart_url(
     return f"{trimmed}/"
 
 
-def find_latest_week(index_html: str) -> str | None:
+def find_latest_week(index_html: str, *, today: date | None = None) -> str | None:
     """The most recent week id linked on the /weekly/ index (e.g. '2026W31'), or None.
 
-    The fixed 'YYYYWNN' format makes lexicographic max == chronological latest.
+    The fixed 'YYYYWNN' format makes lexicographic max == chronological latest. Only real
+    weeks count: '2026W99' has the shape and is not one. With `today`, neither does a week
+    that has not started: the index links those too (2026W49 on 30/11/2026, starting 4/12),
+    and its page is a 404 that used to fail the check before any real week was tried.
     """
-    weeks = _WEEK_LINK_RE.findall(index_html)
+    weeks = [week for week in _WEEK_LINK_RE.findall(index_html) if _has_started(week, today)]
     return max(weeks) if weeks else None
+
+
+def _has_started(week: str, today: date | None) -> bool:
+    start = week_start(week)
+    if start is None:
+        return False
+    return today is None or start <= today
 
 
 def week_start(week: str) -> date | None:
@@ -247,6 +262,19 @@ def spans_multiple_years(weeks: list[str]) -> bool:
 
 USER_AGENT = "BoxMedia/0.1 (+self-hosted media automation; contact via your reverse proxy)"
 REQUEST_TIMEOUT_SECONDS = 20.0
+# The most of one page that is read. A chart, an index or a release page was 135-265 KB when
+# this was set; the whole body used to be read, in a 256 MiB container, and a failed chart
+# page is then kept whole as a snapshot.
+MAX_PAGE_BYTES = 5 * 1024 * 1024
+# Mojo answers a missing trailing slash with one redirect. More than a few is a loop.
+MAX_PAGE_REDIRECTS = 5
+SECURE_SCHEME = "https"
+DEFAULT_PAGE_ENCODING = "utf-8"
+
+
+class PageRefusedError(httpx.HTTPError):
+    """A page that was not read to the end: past the size limit, or redirected somewhere this
+    app will not follow. An HTTPError so every caller treats it as any other failed fetch."""
 TOP_N = 10
 # Operator-selectable depth, 1 to 30 — the range Box Office Mojo's own weekly chart
 # offers. The ceiling is scrape politeness, not a parser limit: every extra title is
@@ -517,7 +545,13 @@ def parse_chart(html: str, *, top_n: int = TOP_N) -> list[BoxOfficeEntry]:
     quietly dropped or filled in would replace a good stored week with a wrong one. Below
     that depth nothing is stored, so a tail row must not cost a week its chart.
     """
-    soup = BeautifulSoup(html, "html.parser")
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+    except ParserRejectedMarkup as exc:
+        # Some Pythons refuse some markup outright (3.11.2 did, `<![x]` for one). That is
+        # not a ScrapeError, so it escaped the fetch: no snapshot, no stored failure, and an
+        # error page for whoever pressed Run.
+        raise MalformedChartError("the page is not HTML this app can read") from exc
     data_rows, indices = _locate_chart(soup)
 
     ranked: list[int] = []
@@ -562,6 +596,7 @@ async def fetch_weekly_chart(
     top_n: int = TOP_N,
     area: str = DOMESTIC_REGION,
     client: httpx.AsyncClient | None = None,
+    skipped: list[SkippedWeek] | None = None,
 ) -> tuple[str, list[BoxOfficeEntry]]:
     """Fetch and parse a chart, returning (resolved_week_id, entries).
 
@@ -576,25 +611,39 @@ async def fetch_weekly_chart(
     weekend fills in over days, and on a Monday night the newest GB weekend listed five films
     — which passed the completeness check and would have been stored as that weekend's chart.
     A week before it that is short as well says the chart itself is short, and the newest wins.
+
+    A newer week whose chart was there and broken is stepped over too, and that is not the
+    routine case: it is appended to `skipped`, when the caller passes a list, and its page is
+    kept as a snapshot. The older chart used to come back with nothing to say a newer one
+    had been set aside.
     """
     owns_client = client is None
     client = client or httpx.AsyncClient(
         headers={"User-Agent": USER_AGENT},
         timeout=REQUEST_TIMEOUT_SECONDS,
-        follow_redirects=True,
     )
     html = ""
     try:
-        candidates = await _week_candidates(client, url, week, area=area)
+        candidates, index_html = await _week_candidates(client, url, week, area=area)
         short: tuple[str, list[BoxOfficeEntry]] | None = None
         for position, candidate in enumerate(candidates):
-            html = await _get_text(client, week_chart_url(url, candidate, area=area))
+            may_step_back = position < len(candidates) - 1
+            page = await _candidate_page(
+                client, url, candidate, area=area, index_html=index_html,
+                missing_is_a_step_back=may_step_back,
+            )
+            if page is None and short is not None:
+                return short  # the newer week was short; this one is not there at all
+            if page is None:
+                continue  # not published yet: step back to the previous week
+            html = page
             try:
-                entries = parse_chart(html, top_n=top_n)
+                entries = await parse_chart_within_time_limit(html, top_n=top_n)
             except ScrapeError as exc:
                 if short is not None:
                     return short  # the newer week was short; this one has no chart at all
-                if position < len(candidates) - 1:
+                if may_step_back:
+                    _set_aside(exc, candidate, html, snapshot_dir, skipped)
                     continue  # current-week lookback: step back to the previous week
                 if isinstance(exc, MalformedChartError):
                     raise  # the week exists, so "no data" would misreport what went wrong
@@ -621,7 +670,7 @@ async def fetch_weekly_chart(
         # Reached only when the last candidate was the first short one: still the best there is.
         return short
     except httpx.HTTPError as exc:
-        raise ScrapeError(f"{FETCH_FAILED_PREFIX}: {exc}") from exc
+        raise ScrapeError(f"{FETCH_FAILED_PREFIX}: {exc}{_asked_to_wait(exc)}") from exc
     except WeekNotPublishedError:
         raise  # not a layout problem, so nothing for the Maintenance card to show
     except ScrapeError:
@@ -630,6 +679,70 @@ async def fetch_weekly_chart(
     finally:
         if owns_client:
             await client.aclose()
+
+
+# How long one page may take to parse. A real chart takes a fraction of a second, most of
+# it starting the process; this is what a page built to stall the parser is cut off at.
+PARSE_TIME_LIMIT_SECONDS = 20.0
+# A fresh interpreter, never a fork of this one: the app is threaded, and a forked copy
+# inherits whatever locks the other threads held at that instant.
+_PARSER_PROCESS_START = "spawn"
+# What the parsing process may hold. A real chart needs about 45 MiB, nearly all of it the
+# imports. 5 MiB of unclosed tags needed 265 MiB within a second, in a container allowed
+# 256: the kernel then kills whichever process it picks, and it need not be this one.
+PARSER_MEMORY_LIMIT_BYTES = 128 * 1024 * 1024
+TOO_MUCH_MEMORY_MESSAGE = "the page needs too much memory to read"
+_PARSED = "parsed"
+
+
+def _parse_in_child(result: Connection, html: str, top_n: int) -> None:
+    """The child's whole job: one page in, entries or the scrape error's name and text out."""
+    resource.setrlimit(
+        resource.RLIMIT_DATA, (PARSER_MEMORY_LIMIT_BYTES, PARSER_MEMORY_LIMIT_BYTES)
+    )
+    try:
+        result.send((_PARSED, parse_chart(html, top_n=top_n)))
+    except ScrapeError as exc:
+        result.send((type(exc).__name__, str(exc)))
+    except MemoryError:
+        result.send((MalformedChartError.__name__, TOO_MUCH_MEMORY_MESSAGE))
+
+
+def _parse_in_killable_process(html: str, top_n: int) -> list[BoxOfficeEntry]:
+    context = multiprocessing.get_context(_PARSER_PROCESS_START)
+    receiver, sender = context.Pipe(duplex=False)
+    child = context.Process(target=_parse_in_child, args=(sender, html, top_n), daemon=True)
+    child.start()
+    sender.close()  # this side never writes, and holding it open would hide the child's exit
+    try:
+        if not receiver.poll(PARSE_TIME_LIMIT_SECONDS):
+            raise MalformedChartError(
+                f"the page took more than {PARSE_TIME_LIMIT_SECONDS:.0f} seconds to read"
+            )
+        try:
+            outcome, payload = receiver.recv()
+        except EOFError:
+            raise MalformedChartError("the page could not be read") from None
+    finally:
+        child.kill()
+        child.join()
+        receiver.close()
+    if outcome == _PARSED:
+        return payload
+    error = MalformedChartError if outcome == MalformedChartError.__name__ else ScrapeError
+    raise error(payload)
+
+
+async def parse_chart_within_time_limit(html: str, *, top_n: int = TOP_N) -> list[BoxOfficeEntry]:
+    """`parse_chart`, in a process of its own that is killed if it runs too long.
+
+    The parser's cost grows with the square of the page for some markup: on the image's
+    Python, 32 KB of unclosed tags takes ten seconds, and a page of the size this app will
+    download takes days. Parsed in the app's own process it held the event loop for all of
+    that time: no pages, no health check, until somebody restarted the container. Nothing
+    running inside this process can be stopped from outside, so it runs outside.
+    """
+    return await asyncio.to_thread(_parse_in_killable_process, html, top_n)
 
 
 def _release_path(cell: object) -> str | None:
@@ -662,18 +775,55 @@ async def fetch_release_imdb_id(
     if not _RELEASE_PATH_RE.match(release_path):
         return None
     try:
-        response = await client.get(urljoin(base_url, release_path))
-        response.raise_for_status()
+        page = await _get_text(client, urljoin(base_url, release_path))
     except httpx.HTTPError:
         return None
-    match = RELEASE_IMDB_RE.search(response.text)
+    match = RELEASE_IMDB_RE.search(page)
     return match.group(1) if match else None
 
 
+def _redirect_target(response: httpx.Response) -> httpx.Request:
+    """Where a redirect leads, if it stays on the host that was asked and keeps its TLS.
+
+    The chart source decides where a redirect points, and followed anywhere it could aim a
+    request at any address this container reaches, whose answer a snapshot would then keep.
+    """
+    asked, following = response.request.url, response.next_request
+    if following is None:
+        raise PageRefusedError(f"{asked} redirected nowhere")
+    downgraded = asked.scheme == SECURE_SCHEME and following.url.scheme != SECURE_SCHEME
+    if following.url.host != asked.host or downgraded:
+        raise PageRefusedError(f"{asked} redirected to another site")
+    return following
+
+
+async def _read_capped(response: httpx.Response) -> str:
+    received = bytearray()
+    async for chunk in response.aiter_bytes():
+        received.extend(chunk)
+        if len(received) > MAX_PAGE_BYTES:
+            raise PageRefusedError(
+                f"{response.request.url} is larger than {MAX_PAGE_BYTES} bytes"
+            )
+    return received.decode(response.charset_encoding or DEFAULT_PAGE_ENCODING, errors="replace")
+
+
 async def _get_text(client: httpx.AsyncClient, target: str) -> str:
-    response = await client.get(target)
-    response.raise_for_status()
-    return response.text
+    """One page from the chart source: read up to a limit, redirects followed on its own host.
+
+    Redirects are followed here, never by the client, whatever the client was built to do.
+    """
+    request = client.build_request("GET", target)
+    for _ in range(MAX_PAGE_REDIRECTS + 1):
+        response = await client.send(request, stream=True, follow_redirects=False)
+        try:
+            if not response.is_redirect:
+                response.raise_for_status()
+                return await _read_capped(response)
+            request = _redirect_target(response)
+        finally:
+            await response.aclose()
+    raise PageRefusedError(f"{target} redirected too many times")
 
 
 def _today() -> date:
@@ -696,32 +846,86 @@ def _may_still_be_published(week: str, area: str, today: date) -> bool:
     return today < start + timedelta(days=days_covered) + PUBLICATION_GRACE
 
 
-async def _newest_listed_week(
-    client: httpx.AsyncClient, url: str, *, area: str = DOMESTIC_REGION
-) -> str | None:
-    """The newest week Mojo's index links, or None when the index cannot be read — where the
-    current lookback starts. It links weeks that have not happened yet, so it says nothing
-    about which are published; the lookback steps back over those.
+class SkippedWeek(NamedTuple):
+    """A newer week the current check stepped over because its chart was there and broken."""
+
+    week: str
+    reason: str
+
+
+HTTP_NOT_FOUND = 404
+RETRY_AFTER_HEADER = "Retry-After"
+
+
+def _set_aside(
+    error: ScrapeError,
+    week: str | None,
+    html: str,
+    snapshot_dir: Path,
+    skipped: list[SkippedWeek] | None,
+) -> None:
+    """Keep what a stepped-over week had to say, when it had something.
+
+    A week with no chart at all is the routine case: Mojo has not published it. A chart
+    that is there and malformed is not, and stepping past it silently threw the page away.
     """
+    if not isinstance(error, MalformedChartError) or week is None:
+        return
+    _snapshot_failure(snapshot_dir, html)
+    if skipped is not None:
+        skipped.append(SkippedWeek(week, str(error)))
+
+
+def _asked_to_wait(error: httpx.HTTPError) -> str:
+    """What the source said about when to come back, for the failure's own message. Nothing
+    here retries: the next check is the schedule's, days away, which honours any wait."""
+    response = getattr(error, "response", None)
+    wait = response.headers.get(RETRY_AFTER_HEADER, "") if response is not None else ""
+    return f" (Box Office Mojo asked to wait {wait} seconds)" if wait.isdigit() else ""
+
+
+async def _candidate_page(
+    client: httpx.AsyncClient,
+    url: str,
+    candidate: str | None,
+    *,
+    area: str,
+    index_html: str | None,
+    missing_is_a_step_back: bool,
+) -> str | None:
+    """One candidate's page, or None when Mojo has no page for it and an older week is still
+    to be tried. The bare index is not asked for twice: it was read to find the candidates."""
+    if candidate is None and index_html is not None:
+        return index_html
     try:
-        index = await client.get(week_chart_url(url, None, area=area))
-    except httpx.HTTPError:
-        return None
-    return find_latest_week(index.text)
+        return await _get_text(client, week_chart_url(url, candidate, area=area))
+    except httpx.HTTPStatusError as exc:
+        not_there = exc.response.status_code == HTTP_NOT_FOUND
+        if not_there and missing_is_a_step_back:
+            return None
+        raise
 
 
 async def _week_candidates(
     client: httpx.AsyncClient, url: str, week: str | None, *, area: str = DOMESTIC_REGION
-) -> list[str | None]:
-    """Weeks to try. A specific `week` is fetched exactly — `[week]`, no fallback — so a
-    picked week with no data errors honestly instead of resolving to a different week.
-    Only the current week steps back over the in-progress week to the last complete chart.
-    `None` means the bare page itself (the test mock serves a chart there)."""
+) -> tuple[list[str | None], str | None]:
+    """Weeks to try, and the index page when it was read to find them.
+
+    A specific `week` is fetched exactly — `[week]`, no fallback — so a picked week with no
+    data errors honestly instead of resolving to a different week. Only the current week
+    steps back over the in-progress week to the last complete chart. `None` means the bare
+    page itself (the test mock serves a chart there), which is then parsed from the index
+    already in hand.
+
+    An index that cannot be read fails here, once. It used to be swallowed and the same URL
+    asked for again, to fail the same way.
+    """
     if week and week != CURRENT_WEEK:
-        return [week]
-    latest = await _newest_listed_week(client, url, area=area)
+        return [week], None
+    index_html = await _get_text(client, week_chart_url(url, None, area=area))
+    latest = find_latest_week(index_html, today=_today())
     if latest is None:
-        return [None]  # bare page (test mock serves a chart there)
+        return [None], index_html
     candidates: list[str | None] = [latest]
     current = latest
     for _ in range(CURRENT_WEEK_MAX_LOOKBACK):
@@ -730,7 +934,7 @@ async def _week_candidates(
             break
         candidates.append(previous)
         current = previous
-    return candidates
+    return candidates, index_html
 
 
 # Writing, listing, serving and clearing snapshots must all agree on the name, or the

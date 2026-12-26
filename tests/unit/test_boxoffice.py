@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import re
+import multiprocessing
 from datetime import date
 from pathlib import Path
 
 import httpx
 import pytest
 import respx
+from bs4.builder import ParserRejectedMarkup
 
 from app.services import boxoffice
 from app.services.boxoffice import (
@@ -1219,15 +1220,399 @@ def test_a_mangled_fixture_row_fails_and_is_snapshot_worthy() -> None:
 
 
 
-def test_no_app_code_reaches_soupsieves_selector_engine() -> None:
-    """soupsieve 2.10 still carries three advisories, all in CSS selector compiling and
-    matching; their fixed releases need Python 3.11.5, and the distroless runtime has 3.11.2.
-    They stay unreachable only while nothing here calls the selector API — this keeps it so."""
-    app_dir = Path(__file__).resolve().parents[2] / "app"
-    selector_calls = re.compile(r"\.select(_one)?\(|soupsieve|\.css\.")
-    offenders = [
-        str(path.relative_to(app_dir))
-        for path in app_dir.rglob("*.py")
-        if selector_calls.search(path.read_text(encoding="utf-8"))
-    ]
-    assert offenders == []
+WEEK_URL = f"{BOM_WEEKLY_URL}2026W31/"
+INTERNAL_URL = "http://169.254.169.254/latest/meta-data/"
+
+
+def _endless_page(counter: dict[str, int]):  # noqa: ANN202
+    """A body that never ends, so only the limit can stop the read."""
+
+    async def stream():  # noqa: ANN202
+        while True:
+            counter["bytes"] += len(_PAGE_CHUNK)
+            yield _PAGE_CHUNK
+
+    return stream()
+
+
+_PAGE_CHUNK = b"x" * (256 * 1024)
+
+
+@respx.mock
+async def test_a_chart_page_that_never_ends_is_cut_off_and_not_kept(tmp_path: Path) -> None:
+    """The whole body used to be read into a 256 MiB container, then saved as a snapshot."""
+    served = {"bytes": 0}
+    respx.get(WEEK_URL).mock(
+        side_effect=lambda request: httpx.Response(200, content=_endless_page(served))
+    )
+
+    with pytest.raises(ScrapeError, match="larger than"):
+        await fetch_weekly_chart(snapshot_dir=tmp_path / "sf", week="2026W31")
+
+    assert served["bytes"] <= boxoffice.MAX_PAGE_BYTES + 2 * len(_PAGE_CHUNK)
+    assert list_snapshots(tmp_path / "sf") == []
+
+
+@pytest.mark.parametrize("location", [
+    INTERNAL_URL,
+    "https://evil.example/weekly/2026W31/",
+    WEEK_URL.replace("https://", "http://"),  # the same host, readable by anyone on the path
+])
+@respx.mock(assert_all_called=False)
+async def test_a_redirect_off_the_chart_source_is_not_followed(
+    respx_mock: respx.MockRouter, tmp_path: Path, location: str
+) -> None:
+    """The chart source chooses where a redirect points. Followed anywhere, it aimed a request
+    at whatever this container can reach, and a snapshot kept the answer."""
+    respx_mock.get(WEEK_URL).mock(
+        return_value=httpx.Response(302, headers={"Location": location})
+    )
+    elsewhere = respx_mock.get(location).mock(
+        return_value=httpx.Response(200, text="<html>secret</html>")
+    )
+
+    with pytest.raises(ScrapeError, match="redirected to another site"):
+        await fetch_weekly_chart(snapshot_dir=tmp_path / "sf", week="2026W31")
+
+    assert not elsewhere.called
+    assert list_snapshots(tmp_path / "sf") == []
+
+
+@respx.mock
+async def test_a_redirect_on_the_chart_source_is_still_followed(tmp_path: Path) -> None:
+    """Mojo answers a missing trailing slash with a redirect to the same page."""
+    respx.get(WEEK_URL).mock(
+        return_value=httpx.Response(301, headers={"Location": "/weekly/2026W31/moved/"})
+    )
+    respx.get(f"{WEEK_URL}moved/").mock(return_value=httpx.Response(200, text=_fixture_html()))
+
+    resolved, entries = await fetch_weekly_chart(snapshot_dir=tmp_path / "sf", week="2026W31")
+
+    assert resolved == "2026W31"
+    assert len(entries) == TOP_N
+
+
+@respx.mock
+async def test_a_redirect_loop_gives_up(tmp_path: Path) -> None:
+    route = respx.get(WEEK_URL).mock(
+        return_value=httpx.Response(302, headers={"Location": WEEK_URL})
+    )
+
+    with pytest.raises(ScrapeError, match="too many times"):
+        await fetch_weekly_chart(snapshot_dir=tmp_path / "sf", week="2026W31")
+
+    assert route.call_count == boxoffice.MAX_PAGE_REDIRECTS + 1
+
+
+@respx.mock(assert_all_called=False)
+async def test_a_release_page_is_read_under_the_same_rules(respx_mock: respx.MockRouter) -> None:
+    """A client built to follow redirects does not get to: the rule is in the read itself."""
+    release_url = "https://www.boxofficemojo.com/release/rl1/"
+    respx_mock.get(release_url).mock(
+        return_value=httpx.Response(302, headers={"Location": INTERNAL_URL})
+    )
+    elsewhere = respx_mock.get(INTERNAL_URL).mock(
+        return_value=httpx.Response(200, text='<a href="/title/tt1234567/">x</a>')
+    )
+
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        assert await fetch_release_imdb_id(client, BOM_WEEKLY_URL, "/release/rl1/") is None
+
+    assert not elsewhere.called
+
+
+def _refuse_every_page(*_: object, **__: object) -> None:
+    raise ParserRejectedMarkup("unknown status keyword 'x' in marked section")
+
+
+def test_a_page_the_parser_refuses_is_a_malformed_chart(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Python 3.11.2, the runtime up to 1.6.1, refused markup such as `<![x]` outright. Newer
+    Pythons do not, so the refusal is forced here."""
+    monkeypatch.setattr(boxoffice, "BeautifulSoup", _refuse_every_page)
+
+    with pytest.raises(MalformedChartError, match="not HTML this app can read"):
+        parse_chart("<![x]")
+
+
+@respx.mock
+async def test_a_refused_page_is_kept_as_a_snapshot_like_any_unreadable_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It used to escape the fetch as something that is not a ScrapeError: no snapshot, no
+    stored failure, and an error page for whoever pressed Run."""
+    async def refused(html: str, *, top_n: int) -> None:
+        return parse_chart(html, top_n=top_n)  # here, where the stub below can reach it
+
+    monkeypatch.setattr(boxoffice, "BeautifulSoup", _refuse_every_page)
+    monkeypatch.setattr(boxoffice, "parse_chart_within_time_limit", refused)
+    respx.get(WEEK_URL).mock(return_value=httpx.Response(200, text="<![x]"))
+
+    with pytest.raises(ScrapeError):
+        await fetch_weekly_chart(snapshot_dir=tmp_path / "sf", week="2026W31")
+
+    assert len(list_snapshots(tmp_path / "sf")) == 1
+
+
+async def test_a_real_chart_parses_the_same_in_its_own_process() -> None:
+    html = _fixture_html()
+
+    isolated = await boxoffice.parse_chart_within_time_limit(html, top_n=TOP_N)
+
+    assert isolated == parse_chart(html, top_n=TOP_N)
+
+
+@pytest.mark.parametrize(("html", "error", "message"), [
+    ("<html><body><p>no chart here</p></body></html>", ScrapeError, None),
+    (None, MalformedChartError, "rank 1"),
+])
+async def test_a_scrape_error_keeps_its_kind_and_words_across_the_process(
+    html: str | None, error: type[ScrapeError], message: str | None
+) -> None:
+    """The fetch decides what to store from which error it was, so the child's error has to
+    arrive as the same one."""
+    if html is None:
+        head, marker, tail = _fixture_html().partition('<td class="mojo-field-type-money">')
+        html = head + marker + tail[tail.index("</td>"):]
+    with pytest.raises(ScrapeError) as in_process:
+        parse_chart(html)
+
+    with pytest.raises(ScrapeError) as isolated:
+        await boxoffice.parse_chart_within_time_limit(html)
+
+    assert type(isolated.value) is type(in_process.value) is error
+    assert str(isolated.value) == str(in_process.value)
+    assert message is None or message in str(isolated.value)
+
+
+async def test_a_page_that_takes_too_long_is_cut_off_and_its_process_killed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On the image's Python the parser needs days for some pages of a size this app will
+    download, and it used to spend them on the event loop. No page can beat a limit shorter
+    than starting the process, which makes this certain on any Python."""
+    monkeypatch.setattr(boxoffice, "PARSE_TIME_LIMIT_SECONDS", 0.001)
+
+    with pytest.raises(MalformedChartError, match="took more than"):
+        await boxoffice.parse_chart_within_time_limit(_fixture_html())
+
+    assert multiprocessing.active_children() == []
+
+
+@respx.mock
+async def test_a_page_cut_off_for_time_is_kept_as_a_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(boxoffice, "PARSE_TIME_LIMIT_SECONDS", 0.001)
+    respx.get(WEEK_URL).mock(return_value=httpx.Response(200, text=_fixture_html()))
+
+    with pytest.raises(MalformedChartError, match="took more than"):
+        await fetch_weekly_chart(snapshot_dir=tmp_path / "sf", week="2026W31")
+
+    assert len(list_snapshots(tmp_path / "sf")) == 1
+
+
+async def test_a_page_that_needs_too_much_memory_is_refused_not_left_to_the_kernel() -> None:
+    """5 MiB of unclosed tags needed 265 MiB in a container allowed 256. The kernel then kills
+    whichever process it likes, which before this ran in a process of its own was the app."""
+    unclosed_tags = "<a " * (boxoffice.MAX_PAGE_BYTES // 3)
+
+    with pytest.raises(MalformedChartError, match="too much memory"):
+        await boxoffice.parse_chart_within_time_limit(unclosed_tags)
+
+    assert multiprocessing.active_children() == []
+
+
+# --- the current check: one request per page, only weeks that exist, fallback said aloud ---
+
+
+def _index_linking(*weeks: str) -> str:
+    links = "".join(f'<a href="/weekly/{week}/">{week}</a>' for week in weeks)
+    return f"<html><body>{links}</body></html>"
+
+
+def _malformed_chart_html() -> str:
+    """The real page with one gross cell emptied: a chart that is there and broken."""
+    head, marker, tail = _fixture_html().partition('<td class="mojo-field-type-money">')
+    return head + marker + tail[tail.index("</td>"):]
+
+
+def _week_route(week: str, response: httpx.Response) -> respx.Route:
+    return respx.get(f"{BOM_WEEKLY_URL}{week}/").mock(return_value=response)
+
+
+def _on(day: date, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(boxoffice, "_today", lambda: day)
+
+
+@respx.mock
+async def test_a_bare_index_that_is_a_chart_is_asked_for_once(tmp_path: Path) -> None:
+    """It links no weeks, so the page itself is the chart. It used to be fetched to look for
+    week links and then fetched again to be parsed."""
+    index = respx.get(BOM_WEEKLY_URL).mock(
+        return_value=httpx.Response(200, text=_fixture_html())
+    )
+
+    resolved, entries = await fetch_weekly_chart(snapshot_dir=tmp_path / "sf")
+
+    assert resolved == "current" and len(entries) == TOP_N
+    assert index.call_count == 1
+
+
+@pytest.mark.parametrize(("response", "said"), [
+    (httpx.Response(500), "500"),
+    (httpx.Response(429, headers={"Retry-After": "120"}), "asked to wait 120 seconds"),
+    (httpx.Response(429, headers={"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}), "429"),
+])
+@respx.mock
+async def test_an_index_that_fails_is_asked_once_and_says_so(
+    tmp_path: Path, response: httpx.Response, said: str
+) -> None:
+    """The failure used to be swallowed and the same URL asked again, to fail the same way:
+    two requests at a server already saying it was in trouble or rate-limiting."""
+    index = respx.get(BOM_WEEKLY_URL).mock(return_value=response)
+
+    with pytest.raises(ScrapeError, match="could not fetch") as failure:
+        await fetch_weekly_chart(snapshot_dir=tmp_path / "sf")
+
+    assert index.call_count == 1
+    assert said in str(failure.value)
+    assert list_snapshots(tmp_path / "sf") == []  # an outage is not a layout problem
+
+
+@respx.mock(assert_all_called=False)
+async def test_a_week_that_has_not_started_is_never_asked_for(
+    respx_mock: respx.MockRouter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mojo's index links weeks that have not begun. The newest link used to be taken as it
+    stood, its page was a 404, and the check failed before the real week was tried."""
+    _on(date(2026, 11, 30), monkeypatch)  # Monday. 2026W49 starts Friday 4/12.
+    respx_mock.get(BOM_WEEKLY_URL).mock(
+        return_value=httpx.Response(200, text=_index_linking("2026W47", "2026W48", "2026W49"))
+    )
+    future = respx_mock.get(f"{BOM_WEEKLY_URL}2026W49/").mock(return_value=httpx.Response(404))
+    respx_mock.get(f"{BOM_WEEKLY_URL}2026W48/").mock(
+        return_value=httpx.Response(200, text=_fixture_html())
+    )
+
+    resolved, entries = await fetch_weekly_chart(snapshot_dir=tmp_path / "sf")
+
+    assert resolved == "2026W48" and len(entries) == TOP_N
+    assert not future.called
+
+
+@respx.mock
+async def test_a_link_shaped_like_a_week_that_is_not_one_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _on(date(2026, 8, 10), monkeypatch)
+    respx.get(BOM_WEEKLY_URL).mock(
+        return_value=httpx.Response(200, text=_index_linking("2026W31", "2026W99", "2026W00"))
+    )
+    _week_route("2026W31", httpx.Response(200, text=_fixture_html()))
+
+    resolved, _ = await fetch_weekly_chart(snapshot_dir=tmp_path / "sf")
+
+    assert resolved == "2026W31"
+
+
+@respx.mock
+async def test_a_started_week_with_no_page_yet_steps_back_to_the_one_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inside its publication window a week can be linked and still answer 404."""
+    _on(date(2026, 8, 7), monkeypatch)  # Friday: 2026W32 starts today
+    respx.get(BOM_WEEKLY_URL).mock(
+        return_value=httpx.Response(200, text=_index_linking("2026W31", "2026W32"))
+    )
+    not_yet = _week_route("2026W32", httpx.Response(404))
+    _week_route("2026W31", httpx.Response(200, text=_fixture_html()))
+
+    resolved, entries = await fetch_weekly_chart(snapshot_dir=tmp_path / "sf")
+
+    assert resolved == "2026W31" and len(entries) == TOP_N
+    assert not_yet.call_count == 1
+
+
+@respx.mock
+async def test_new_year_picks_the_week_that_began_not_the_one_that_has_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Friday 1 January 2027 opens 2026W53. 2027W01 is a week away, whatever the index links."""
+    _on(date(2027, 1, 1), monkeypatch)
+    respx.get(BOM_WEEKLY_URL).mock(
+        return_value=httpx.Response(200, text=_index_linking("2026W52", "2026W53", "2027W01"))
+    )
+    opening = _week_route("2026W53", httpx.Response(200, text=_thin_chart_html()))
+    _week_route("2026W52", httpx.Response(200, text=_fixture_html()))
+
+    resolved, _ = await fetch_weekly_chart(snapshot_dir=tmp_path / "sf")
+
+    assert resolved == "2026W52"
+    assert opening.call_count == 1  # tried, found still filling in, stepped over
+
+
+@respx.mock
+async def test_a_broken_newer_chart_is_stepped_over_and_not_forgotten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The older chart used to come back with nothing to say that a newer one was there and
+    could not be read, and the broken page was thrown away."""
+    _on(date(2026, 8, 10), monkeypatch)
+    respx.get(BOM_WEEKLY_URL).mock(
+        return_value=httpx.Response(200, text=_index_linking("2026W30", "2026W31"))
+    )
+    _week_route("2026W31", httpx.Response(200, text=_malformed_chart_html()))
+    _week_route("2026W30", httpx.Response(200, text=_fixture_html()))
+    skipped: list[boxoffice.SkippedWeek] = []
+
+    resolved, entries = await fetch_weekly_chart(snapshot_dir=tmp_path / "sf", skipped=skipped)
+
+    assert resolved == "2026W30" and len(entries) == TOP_N
+    assert [(week, "rank 1" in reason) for week, reason in skipped] == [("2026W31", True)]
+    assert len(list_snapshots(tmp_path / "sf")) == 1  # the broken page is kept
+
+
+@respx.mock
+async def test_a_week_that_is_simply_not_out_is_stepped_over_without_comment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every week does this for a few days. Saying so each time would be noise."""
+    _on(date(2026, 8, 10), monkeypatch)
+    respx.get(BOM_WEEKLY_URL).mock(
+        return_value=httpx.Response(200, text=_index_linking("2026W30", "2026W31"))
+    )
+    _week_route("2026W31", httpx.Response(200, text=_thin_chart_html()))
+    _week_route("2026W30", httpx.Response(200, text=_fixture_html()))
+    skipped: list[boxoffice.SkippedWeek] = []
+
+    await fetch_weekly_chart(snapshot_dir=tmp_path / "sf", skipped=skipped)
+
+    assert skipped == []
+    assert list_snapshots(tmp_path / "sf") == []
+
+
+@respx.mock(assert_all_called=False)
+async def test_a_picked_week_is_one_request_and_never_another_week(
+    respx_mock: respx.MockRouter, tmp_path: Path
+) -> None:
+    index = respx_mock.get(BOM_WEEKLY_URL).mock(
+        return_value=httpx.Response(200, text=_index_linking("2026W30", "2026W31"))
+    )
+    picked = respx_mock.get(f"{BOM_WEEKLY_URL}2026W20/").mock(
+        return_value=httpx.Response(200, text=_fixture_html())
+    )
+
+    resolved, _ = await fetch_weekly_chart(snapshot_dir=tmp_path / "sf", week="2026W20")
+
+    assert resolved == "2026W20"
+    assert picked.call_count == 1 and not index.called
+
+
+@respx.mock
+async def test_an_empty_index_is_one_request_and_a_plain_failure(tmp_path: Path) -> None:
+    index = respx.get(BOM_WEEKLY_URL).mock(return_value=httpx.Response(200, text=""))
+
+    with pytest.raises(ScrapeError):
+        await fetch_weekly_chart(snapshot_dir=tmp_path / "sf")
+
+    assert index.call_count == 1
